@@ -108,21 +108,48 @@ function updatePosixShellProfiles(home: string): string[] {
   return updated
 }
 
-function updateWindowsPowerShellProfiles(home: string, binDir: string): string[] {
+function psSingleQuote(value: string): string {
+  return `'${value.replace(/'/g, "''")}'`
+}
+
+function resolveWindowsDocumentsDirs(home: string, querySystem: boolean): string[] {
+  const dirs = new Set<string>([join(home, 'Documents'), join(home, 'OneDrive', 'Documents')])
+  if (querySystem) {
+    try {
+      const actual = execFileSync(
+        'powershell.exe',
+        ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', "[Environment]::GetFolderPath('MyDocuments')"],
+        { timeout: 5000, encoding: 'utf8' }
+      ).trim()
+      if (actual) dirs.add(actual)
+    } catch {
+      // Fall back to standard Documents paths.
+    }
+  }
+  return [...dirs]
+}
+
+function updateWindowsPowerShellProfiles(home: string, binDir: string, querySystem: boolean): string[] {
   const updated: string[] = []
-  const profilePaths = [
-    join(home, 'Documents', 'WindowsPowerShell', 'Microsoft.PowerShell_profile.ps1'),
-    join(home, 'Documents', 'PowerShell', 'Microsoft.PowerShell_profile.ps1')
-  ]
+  const docsDirs = resolveWindowsDocumentsDirs(home, querySystem)
+  const profilePaths: string[] = []
+  for (const docsDir of docsDirs) {
+    if (!existsSync(docsDir) && docsDir !== join(home, 'Documents')) continue
+    profilePaths.push(
+      join(docsDir, 'WindowsPowerShell', 'Microsoft.PowerShell_profile.ps1'),
+      join(docsDir, 'PowerShell', 'Microsoft.PowerShell_profile.ps1')
+    )
+  }
   const blockLines = [
-    `$__orcaPacksBin = ${JSON.stringify(binDir)}`,
+    `$__orcaPacksBin = ${psSingleQuote(binDir)}`,
     'if (-not ($env:Path -split ";" | Select-Object -First 1 | Where-Object { $_ -ieq $__orcaPacksBin })) {',
     '  $env:Path = "$__orcaPacksBin;$env:Path"',
     '}'
   ]
   for (const profilePath of profilePaths) {
     const parent = join(profilePath, '..')
-    if (!existsSync(parent) && profilePath.includes('WindowsPowerShell')) {
+    const isWinPs = profilePath.includes('WindowsPowerShell')
+    if (!existsSync(parent) && isWinPs) {
       mkdirSync(parent, { recursive: true })
     }
     if (!existsSync(parent)) continue
@@ -138,12 +165,14 @@ function updateWindowsPowerShellProfiles(home: string, binDir: string): string[]
 
 function prependWindowsUserPath(binDir: string): boolean {
   const psScript = [
-    `$bin = ${JSON.stringify(binDir)}`,
+    `$bin = ${psSingleQuote(binDir)}`,
+    '$normBin = $bin.TrimEnd("\\").ToLowerInvariant()',
     '$cur = [Environment]::GetEnvironmentVariable("Path", "User")',
     '$parts = @()',
     'if ($cur) { $parts = $cur -split ";" | Where-Object { $_ -and $_.Trim() -ne "" } }',
-    'if ($parts.Count -gt 0 -and $parts[0].TrimEnd("\\") -ieq $bin.TrimEnd("\\")) { exit 0 }',
-    '$filtered = @($bin) + ($parts | Where-Object { $_.TrimEnd("\\") -ine $bin.TrimEnd("\\") })',
+    '$norm = { param($p) ($p -replace "\\\\+", "\\").TrimEnd("\\").ToLowerInvariant() }',
+    'if ($parts.Count -gt 0 -and $parts[0] -eq $bin) { exit 0 }',
+    '$filtered = @($bin) + ($parts | Where-Object { (& $norm $_) -ne $normBin })',
     '[Environment]::SetEnvironmentVariable("Path", ($filtered -join ";"), "User")'
   ].join('; ')
   try {
@@ -204,8 +233,9 @@ export function ensureAgyShim(opts?: {
   let updatedWindowsUserPath = false
   if (updateUserPath) {
     if (platform === 'win32') {
-      updatedProfiles = updateWindowsPowerShellProfiles(home, binDir)
-      if (!opts?.home && process.env.ORCA_PACKS_SKIP_REGISTRY_PATH !== '1') {
+      const querySystem = !opts?.home && process.env.ORCA_PACKS_SKIP_REGISTRY_PATH !== '1'
+      updatedProfiles = updateWindowsPowerShellProfiles(home, binDir, querySystem)
+      if (querySystem) {
         updatedWindowsUserPath = prependWindowsUserPath(binDir)
       }
     } else {
