@@ -41,6 +41,7 @@ const EMPTY_SNAPSHOT: PacksSnapshot = {
   agents: [],
   bots: [],
   installedBots: [],
+  workspaceRecords: [],
   syncing: false,
   selectedAgentSlug: null,
   activeWorkspace: null
@@ -1327,9 +1328,64 @@ export default function Panel() {
                   <Text muted size="xs">
                     Orchestration:{' '}
                     <Code>
-                      orca orchestration worker-start --worktree new-top-level --name cody-task --agent antigravity --spec "..."
+                      orca orchestration worker-start --worktree new-child --keep-open --name cody-task --agent antigravity --spec "..."
                     </Code>
                   </Text>
+
+                  {(data.workspaceRecords ?? []).length > 0 ? (
+                    <Collapsible title={`Recent provisioned workspaces (${(data.workspaceRecords ?? []).length})`}>
+                      <Stack gap="xs">
+                        {(data.workspaceRecords ?? []).slice(0, 12).map((rec) => (
+                          <Card
+                            key={`${rec.workspacePath}:${rec.updatedAt}`}
+                            title={`${rec.workspaceName} (${rec.agentName})`}
+                            description={rec.workspacePath}
+                          >
+                            <Stack gap="xs">
+                              <Row gap="xs" wrap>
+                                <Badge tone="accent">{rec.harness}</Badge>
+                                <Badge tone="neutral">{rec.mode}</Badge>
+                                <Badge tone="neutral">{rec.host}</Badge>
+                                {rec.observedModel || rec.requestedModel ? (
+                                  <Badge tone="neutral">{rec.observedModel || rec.requestedModel}</Badge>
+                                ) : null}
+                                {rec.observedEffort || rec.requestedEffort ? (
+                                  <Badge tone="warning">{rec.observedEffort || rec.requestedEffort}</Badge>
+                                ) : null}
+                                <Badge tone="neutral">{rec.skills.length} skills</Badge>
+                              </Row>
+                              <KeyValue
+                                label="Applied pack record"
+                                items={[
+                                  {
+                                    label: 'Model / Effort',
+                                    value: `${rec.observedModel ?? rec.requestedModel ?? 'default'} / ${rec.observedEffort ?? rec.requestedEffort ?? 'default'}${rec.observedSource ? ` (${rec.observedSource})` : ''}`,
+                                    code: true
+                                  },
+                                  {
+                                    label: 'Instructions',
+                                    value: rec.instructionsFile ?? 'none',
+                                    code: true
+                                  },
+                                  {
+                                    label: 'Skills',
+                                    value: rec.skills.length > 0 ? rec.skills.join(', ') : 'none'
+                                  },
+                                  {
+                                    label: 'Env vars',
+                                    value:
+                                      rec.envVarsConfigured.length > 0
+                                        ? rec.envVarsConfigured.join(', ')
+                                        : 'See .orca-pack-record.json'
+                                  }
+                                ]}
+                              />
+                            </Stack>
+                          </Card>
+                        ))}
+                      </Stack>
+                    </Collapsible>
+                  ) : null}
                 </Stack>
               )}
             </Stack>
@@ -1479,6 +1535,11 @@ export default function Panel() {
                         {pack.error ? (
                           <Text tone="danger" size="xs">
                             {pack.error}
+                          </Text>
+                        ) : null}
+                        {pack.recoveryNote ? (
+                          <Text tone="warning" size="xs">
+                            {pack.recoveryNote}
                           </Text>
                         ) : null}
                         <Row gap="xs">
