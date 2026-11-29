@@ -1374,6 +1374,7 @@ test('collects Fleet snapshot across hosts, parses remote records & drift, forma
     })
 
     assert.equal(fleet.counts.running, 2)
+    assert.equal(fleet.counts.failed, 0)
     assert.equal(fleet.counts.needsYou, 1)
     assert.equal(fleet.bots.length, 1)
     assert.equal(fleet.bots[0]?.activeWorkers, 2)
@@ -1382,15 +1383,167 @@ test('collects Fleet snapshot across hosts, parses remote records & drift, forma
       fleet.bots[0]?.items[0]?.gate?.options.map((o) => o.label),
       ['Keep open', 'Clean up']
     )
+    const codyWorker = fleet.bots[0]?.items[0]?.workers.find((w) => w.agentSlug === 'cody')
+    assert.equal(codyWorker?.agentName, 'Cody')
+    assert.equal(codyWorker?.actualSource, 'configured')
     const pcWorker = fleet.bots[0]?.items[0]?.workers.find((w) => w.host === 'desktop-pc')
+    assert.equal(pcWorker?.agentName, 'Doug')
     assert.equal(pcWorker?.model, 'claude-opus-5-5')
     assert.equal(pcWorker?.effort, 'medium')
+    assert.equal(pcWorker?.actualSource, 'session-jsonl')
     assert.equal(fleet.packDrifts[0]?.drifted, true)
 
     const sb = formatFleetStatusBar(fleet)
     assert.ok(sb.text.includes('● 2'))
     assert.ok(sb.text.includes('1 need you'))
     assert.equal(sb.tone, 'danger')
+
+    // Failed worker with harness/model mismatch: Fleet must show actual launched codex/gpt-5.4,
+    // surface a mismatchWarning against pack antigravity/gemini-4-neon, and report state='failed'
+    // (counted in counts.failed, NOT counts.running).
+    const mismatchOrca = async (args: string[]): Promise<string> => {
+      if (args[0] === 'bot' && args[1] === 'list') {
+        return JSON.stringify({ ok: true, result: { bots: [{ id: 'bot-1', name: 'Orca', agent: 'claude' }] } })
+      }
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+        return JSON.stringify({
+          ok: true,
+          result: {
+            items: [
+              {
+                uid: 'item-uid-3',
+                number: 3,
+                title: 'Mismatch proof',
+                status: 'in_progress',
+                links: [
+                  {
+                    kind: 'dispatch',
+                    ref: 'ctx_randy_bad',
+                    title: 'Worker randy-fleet-1',
+                    state: 'working',
+                    host: null,
+                    startedAt: nowMs - 20_000,
+                    settledAt: null
+                  }
+                ],
+                createdAt: nowMs - 30_000,
+                updatedAt: nowMs - 5_000,
+                closedAt: null
+              }
+            ]
+          }
+        })
+      }
+      if (args[0] === 'orchestration' && args[1] === 'worker-list') {
+        return JSON.stringify({
+          ok: true,
+          result: {
+            workers: [
+              {
+                dispatchId: 'ctx_randy_bad',
+                state: 'running',
+                liveness: 'live',
+                terminal: 'structworker_bad',
+                terminalState: 'retained',
+                workspace: 'repo::/ws/randy-fleet-1',
+                host: 'local'
+              }
+            ]
+          }
+        })
+      }
+      if (args[0] === 'orchestration' && args[1] === 'worker-show') {
+        return JSON.stringify({
+          ok: true,
+          result: {
+            dispatch: { id: 'ctx_randy_bad', status: 'dispatched' },
+            worker: {
+              state: 'ready',
+              worktreeId: 'repo::/ws/randy-fleet-1',
+              startOptions: {
+                agent: 'codex',
+                launch: {
+                  effective: { agent: 'codex', model: 'gpt-5.4', effort: 'high' }
+                }
+              }
+            },
+            projection: { provider: { id: 'codex', model: 'gpt-5.4' } }
+          }
+        })
+      }
+      if (args[0] === 'worktree' && args[1] === 'ps') {
+        return JSON.stringify({
+          ok: true,
+          result: {
+            worktrees: [
+              {
+                worktreeId: 'repo::/ws/randy-fleet-1',
+                path: '/ws/randy-fleet-1',
+                sidebarStatus: 'failed',
+                agents: [{ agentType: 'codex', state: 'done', mainAgent: { state: 'done', outcome: 'failure' } }]
+              }
+            ]
+          }
+        })
+      }
+      if (args[0] === 'environment' && args[1] === 'list') {
+        return JSON.stringify({ ok: true, result: { environments: [] } })
+      }
+      if (args[0] === 'status') {
+        return JSON.stringify({
+          ok: true,
+          result: { app: { running: true, desktopWindowStatus: 'available' }, runtime: { reachable: true } }
+        })
+      }
+      return '{}'
+    }
+
+    const mismatchFleet = await collectFleetSnapshot({
+      packs: [],
+      agents: [
+        {
+          slug: 'randy',
+          name: 'Randy',
+          description: '',
+          harness: 'antigravity',
+          model: 'gemini-4-neon',
+          effort: 'high',
+          fallbacks: [],
+          skills: [],
+          mcp: {},
+          mcpServers: [],
+          packSlug: 'jayleaton-agent-pack',
+          packUrl: '',
+          instructions: '',
+          instructionsPreview: '',
+          hasLocalChanges: false
+        }
+      ],
+      packBots: [],
+      installedBots: [],
+      workspaces: [],
+      summaryPopoverOpen: false,
+      localHostName: 'Studio-01',
+      nowMs,
+      home: homeDir,
+      runOrca: mismatchOrca,
+      checkLocalListen: async () => ({ localhostOnly: false, summary: '*:6768 (LAN)' })
+    })
+    assert.equal(mismatchFleet.counts.running, 0)
+    assert.equal(mismatchFleet.counts.failed, 1)
+    assert.equal(mismatchFleet.bots[0]?.activeWorkers, 0)
+    const randyRow = mismatchFleet.bots[0]?.items[0]?.workers[0]
+    assert.equal(randyRow?.agentName, 'Randy')
+    assert.equal(randyRow?.state, 'failed')
+    assert.equal(randyRow?.harness, 'codex')
+    assert.equal(randyRow?.model, 'gpt-5.4')
+    assert.equal(randyRow?.effort, 'high')
+    assert.equal(randyRow?.actualSource, 'launch-effective')
+    assert.ok(randyRow?.mismatchWarning?.includes('codex/gpt-5.4'))
+    assert.ok(randyRow?.mismatchWarning?.includes('antigravity/gemini-4-neon'))
+    const failBar = formatFleetStatusBar(mismatchFleet)
+    assert.ok(failBar.text.includes('1 failed'))
+    assert.equal(failBar.tone, 'danger')
 
     // Clicking a desktop-pc worker opens its workspace via workspace.open.
     let openedId = ''

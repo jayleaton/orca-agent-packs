@@ -196,7 +196,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let pendingCaptain: PendingCaptainSetup | null = null
   let fleetSnapshot: FleetSnapshot = {
     updatedAt: 0,
-    counts: { running: 0, needsYou: 0, waiting: 0, doneToday: 0 },
+    counts: { running: 0, needsYou: 0, waiting: 0, failed: 0, doneToday: 0 },
     bots: [],
     hosts: [],
     quotaWarnings: [],
