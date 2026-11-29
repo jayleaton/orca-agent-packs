@@ -43,6 +43,21 @@
         "id": "sync-packs",
         "title": "Sync agent packs",
         "when": "global"
+      },
+      {
+        "id": "open-fleet-summary",
+        "title": "Toggle Fleet status popover",
+        "when": "global"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "fleet-status",
+        "text": "● 0",
+        "icon": "activity",
+        "tone": "neutral",
+        "tooltip": "Agent Packs Fleet — click to view host health, pack drift, and open Fleet",
+        "command": "open-fleet-summary"
       }
     ],
     "events": [
@@ -54,6 +69,9 @@
       },
       {
         "on": "workspace.changed"
+      },
+      {
+        "on": "agent.status.changed"
       }
     ],
     "hooks": [
@@ -93,6 +111,12 @@
   "capabilities": [
     {
       "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    },
+    {
+      "kind": "agent:read"
     },
     {
       "kind": "agent:launch"

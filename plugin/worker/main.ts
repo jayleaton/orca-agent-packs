@@ -5,11 +5,22 @@ import { basename } from 'node:path'
 import { promisify } from 'node:util'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type {
+  FleetSnapshot,
+  InstalledOrcaBotSummary,
+  OrcaProjectSummary,
   PackAgentSummary,
   PackBotSummary,
   PackSummary,
-  PacksSnapshot
+  PacksSnapshot,
+  PendingCaptainSetup
 } from '../src/protocol'
+import {
+  collectFleetSnapshot,
+  formatFleetStatusBar,
+  openFleetWorkerThread,
+  resolveFleetGate,
+  type FleetWorkspaceSummary
+} from './fleet-collector'
 import {
   findMatchingInstalledBot,
   listInstalledOrcaBots,
@@ -56,9 +67,14 @@ import {
 
 const execFileAsync = promisify(execFile)
 const PERIODIC_SYNC_INTERVAL_MS = 2 * 60_000
+const FLEET_SAFETY_REFRESH_MS = 60_000
+const FLEET_EVENT_DEBOUNCE_MS = 600
 const WRITE_ACCESS_CACHE_MS = 10 * 60_000
 
 let activePeriodicTimer: ReturnType<typeof setInterval> | null = null
+let activeFleetTimer: ReturnType<typeof setInterval> | null = null
+let activeFleetDebounce: ReturnType<typeof setTimeout> | null = null
+let activeCaptainWatchTimer: ReturnType<typeof setInterval> | null = null
 let activeDisposer: (() => void) | null = null
 
 interface WorkspaceRecord {
@@ -163,7 +179,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   const agentsBySlug = new Map<string, PackAgent>()
   const botsBySlug = new Map<string, PackBot>()
   const workspacesById = new Map<string, WorkspaceRecord>()
+  const fleetWorkspacesById = new Map<string, FleetWorkspaceSummary>()
   const projectNamesById = new Map<string, string>()
+  const projectsByKey = new Map<string, OrcaProjectSummary>()
   const pendingCreates: PendingCreate[] = []
   const pendingLaunches: PendingLaunch[] = []
   const terminalBindings = new Map<string, TerminalAgentBinding>()
@@ -175,6 +193,17 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let lastFullSyncAt = 0
   let packUrlsText = ''
   let selectedAgentSlug: string | null = null
+  let pendingCaptain: PendingCaptainSetup | null = null
+  let fleetSnapshot: FleetSnapshot = {
+    updatedAt: 0,
+    counts: { running: 0, needsYou: 0, waiting: 0, doneToday: 0 },
+    bots: [],
+    hosts: [],
+    quotaWarnings: [],
+    packDrifts: [],
+    summaryPopoverOpen: false
+  }
+  let inFlightFleetRefresh: Promise<FleetSnapshot> | null = null
   let activeContext: {
     workspaceId?: string
     branch: string
@@ -183,16 +212,28 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let disposed = false
   const writeAccessCache = new Map<string, { canPush: boolean; checkedAt: number }>()
 
-  if (activePeriodicTimer) {
-    clearInterval(activePeriodicTimer)
-    activePeriodicTimer = null
-  }
-  activeDisposer = () => {
-    disposed = true
+  function clearAllTimers(): void {
     if (activePeriodicTimer) {
       clearInterval(activePeriodicTimer)
       activePeriodicTimer = null
     }
+    if (activeFleetTimer) {
+      clearInterval(activeFleetTimer)
+      activeFleetTimer = null
+    }
+    if (activeFleetDebounce) {
+      clearTimeout(activeFleetDebounce)
+      activeFleetDebounce = null
+    }
+    if (activeCaptainWatchTimer) {
+      clearInterval(activeCaptainWatchTimer)
+      activeCaptainWatchTimer = null
+    }
+  }
+  clearAllTimers()
+  activeDisposer = () => {
+    disposed = true
+    clearAllTimers()
   }
 
   function rebuildAgentIndex(): void {
@@ -295,10 +336,38 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   }
 
+  function enrichInstalledBotsWithProjectLinks(
+    installed: InstalledOrcaBotSummary[]
+  ): InstalledOrcaBotSummary[] {
+    const linkMap = new Map<string, { projectName: string; host?: string; repoPath?: string }>()
+    for (const pack of packsBySlug.values()) {
+      const meta = readPackMeta(pack.dir, pack.slug)
+      for (const [key, link] of Object.entries(meta.botProjectLinks ?? {})) {
+        linkMap.set(key.toLowerCase(), link)
+      }
+    }
+    return installed.map((ib) => {
+      const link =
+        linkMap.get(ib.folder.toLowerCase()) ??
+        linkMap.get(ib.id.toLowerCase()) ??
+        linkMap.get(ib.name.toLowerCase())
+      const linkedProject = link?.projectName ?? ib.syncedProject
+      return {
+        ...ib,
+        ...(linkedProject ? { linkedProject } : {}),
+        ...(link?.host ? { linkedHost: link.host } : {}),
+        ...(link?.repoPath ? { linkedRepoPath: link.repoPath } : {})
+      }
+    })
+  }
+
   function buildSnapshot(): PacksSnapshot {
     const agents = listAgents()
     const bots = listBots()
-    const installedBots = listInstalledOrcaBots()
+    const installedBots = enrichInstalledBotsWithProjectLinks(listInstalledOrcaBots())
+    const projects = [...projectsByKey.values()].sort((a, b) =>
+      `${a.name}:${a.host}`.localeCompare(`${b.name}:${b.host}`)
+    )
     const activeWs = activeContext?.workspaceId
       ? {
           id: activeContext.workspaceId,
@@ -321,6 +390,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       agents: agents.map(toAgentSummary),
       bots: bots.map(toBotSummary),
       installedBots,
+      projects,
+      pendingCaptain,
       workspaceRecords: listWorkspaceRecords({ limit: 20 }),
       syncing,
       selectedAgentSlug,
@@ -629,13 +700,94 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return buildSnapshot()
   }
 
+  function publishFleetSnapshot(): void {
+    if (disposed) return
+    try {
+      orca.panels.post('fleet.updated', fleetSnapshot)
+    } catch {
+      // No open panel or worker shutting down.
+    }
+  }
+
+  async function updateStatusBarFromFleet(): Promise<void> {
+    if (disposed || !orca.host.has('statusBar.update')) return
+    const formatted = formatFleetStatusBar(fleetSnapshot)
+    try {
+      await orca.host.call('statusBar.update', {
+        id: 'fleet-status',
+        text: formatted.text,
+        icon: 'activity',
+        tone: formatted.tone,
+        tooltip: formatted.tooltip,
+        visible: true
+      })
+    } catch {
+      // Headless server or status bar unavailable.
+    }
+  }
+
+  function refreshFleetSnapshot(): Promise<FleetSnapshot> {
+    if (inFlightFleetRefresh) return inFlightFleetRefresh
+    inFlightFleetRefresh = (async () => {
+      await refreshWorkspaces(1200)
+      let liveAgents: {
+        terminalId: string | null
+        title: string | null
+        agent: string | null
+        state: 'working' | 'blocked' | 'waiting' | 'done'
+        stateStartedAt: number
+        sessionId?: string | null
+        task?: { title: string } | null
+      }[] = []
+      if (orca.host.has('agents.list')) {
+        try {
+          const res = await orca.host.call('agents.list')
+          liveAgents = res.agents ?? []
+        } catch {
+          // Non-fatal.
+        }
+      }
+      const snap = buildSnapshot()
+      fleetSnapshot = await collectFleetSnapshot({
+        packs: snap.packs,
+        agents: snap.agents,
+        packBots: snap.bots,
+        installedBots: snap.installedBots,
+        workspaces: [...fleetWorkspacesById.values()],
+        liveAgents,
+        summaryPopoverOpen: fleetSnapshot.summaryPopoverOpen
+      })
+      publishFleetSnapshot()
+      await updateStatusBarFromFleet()
+      return fleetSnapshot
+    })().finally(() => {
+      inFlightFleetRefresh = null
+    })
+    return inFlightFleetRefresh
+  }
+
+  function scheduleFleetRefresh(delayMs = FLEET_EVENT_DEBOUNCE_MS): void {
+    if (disposed) return
+    if (activeFleetDebounce) clearTimeout(activeFleetDebounce)
+    activeFleetDebounce = setTimeout(() => {
+      activeFleetDebounce = null
+      void refreshFleetSnapshot()
+    }, delayMs)
+    activeFleetDebounce.unref?.()
+  }
+
   async function refreshWorkspaces(timeoutMs = 1500): Promise<void> {
     if (!orca.host.has('workspace.list')) return
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), timeoutMs)
     try {
-      const res = await orca.host.call('workspace.list', {}, { signal: controller.signal })
+      const res = await orca.host.call(
+        'workspace.list',
+        { includeStatus: true },
+        { signal: controller.signal }
+      )
       workspacesById.clear()
+      fleetWorkspacesById.clear()
       for (const ws of res.workspaces) {
         workspacesById.set(ws.id, {
           id: ws.id,
@@ -644,13 +796,85 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           path: ws.path,
           hostId: ws.hostId
         })
+        fleetWorkspacesById.set(ws.id, {
+          id: ws.id,
+          kind: ws.kind,
+          name: ws.name,
+          project: ws.project,
+          path: ws.path,
+          branch: ws.branch,
+          hostId: ws.hostId,
+          status: ws.status
+        })
       }
       if (orca.host.has('project.list')) {
-        const projRes = await orca.host.call('project.list', {}, { signal: controller.signal })
+        const [projRes, envsList] = await Promise.all([
+          orca.host.call('project.list', {}, { signal: controller.signal }),
+          execFileAsync('orca', ['environment', 'list', '--json'], { timeout: 1200 })
+            .then(({ stdout }) => {
+              const parsed = JSON.parse(stdout) as {
+                result?: { environments?: { id: string; name: string; runtimeId?: string }[] }
+              }
+              return parsed.result?.environments ?? []
+            })
+            .catch(() => [] as { id: string; name: string; runtimeId?: string }[])
+        ])
+        const envNames = new Map<string, string>()
+        for (const env of envsList) {
+          envNames.set(`runtime:${env.id}`, env.name)
+          if (env.runtimeId) envNames.set(`runtime:${env.runtimeId}`, env.name)
+        }
         projectNamesById.clear()
+        projectsByKey.clear()
+        const localName = hostname()
         for (const p of projRes.projects) {
           projectNamesById.set(p.id, p.name)
+          if (p.hidden) continue
+          const hostId = p.hostId ?? 'local'
+          const hostLabel =
+            hostId === 'local'
+              ? localName
+              : envNames.get(hostId) ??
+                (hostId.startsWith('runtime:') ? 'paired host' : hostId.replace(/^ssh:/, ''))
+          projectsByKey.set(`${hostId}:${p.id}`, {
+            id: p.id,
+            name: p.name,
+            path: p.path,
+            host: hostLabel,
+            hostId,
+            kind: p.kind
+          })
         }
+        // Also discover repos on paired environments (e.g. desktop-pc) so the project picker spans hosts.
+        await Promise.all(
+          envsList.map(async (env) => {
+            try {
+              const { stdout } = await execFileAsync(
+                'orca',
+                ['repo', 'list', '--environment', env.name, '--json'],
+                { timeout: 2500 }
+              )
+              const parsed = JSON.parse(stdout) as {
+                result?: { repos?: { id: string; displayName: string; path: string; kind?: string }[] }
+              }
+              for (const r of parsed.result?.repos ?? []) {
+                const key = `runtime:${env.id}:${r.id}`
+                if (!projectsByKey.has(key)) {
+                  projectsByKey.set(key, {
+                    id: r.id,
+                    name: r.displayName,
+                    path: r.path,
+                    host: env.name,
+                    hostId: `runtime:${env.id}`,
+                    kind: r.kind === 'folder' ? 'folder' : 'git'
+                  })
+                }
+              }
+            } catch {
+              // Paired host unreachable; skip silently.
+            }
+          })
+        )
       }
     } catch {
       // Non-fatal; workspace events and create hooks also keep the cache fresh.
@@ -1052,11 +1276,21 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     workspacesById.set(event.workspaceId, record)
     workspacesById.set(id, record)
     provisionIfMatched(record)
+    scheduleFleetRefresh()
   })
 
   orca.events.on('workspace.removed', (event) => {
     workspacesById.delete(event.workspaceId)
-    if (event.workspaceListId) workspacesById.delete(event.workspaceListId)
+    fleetWorkspacesById.delete(event.workspaceId)
+    if (event.workspaceListId) {
+      workspacesById.delete(event.workspaceListId)
+      fleetWorkspacesById.delete(event.workspaceListId)
+    }
+    scheduleFleetRefresh()
+  })
+
+  orca.events.on('agent.status.changed', () => {
+    scheduleFleetRefresh()
   })
 
   orca.events.on('workspace.changed', (event) => {
@@ -1091,6 +1325,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   orca.panels.handle('packs.state', () => buildSnapshot())
   orca.panels.handle('packs.panelOpened', () => {
     void syncIfStale(5_000)
+    void refreshWorkspaces(1200).then(() => publishSnapshot())
+    scheduleFleetRefresh(100)
     return buildSnapshot()
   })
   orca.panels.handle('packs.sync', () => syncConfiguredPacks())
@@ -1625,8 +1861,195 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   }
 
+  async function recordBotProjectLinkInPack(args: {
+    packSlug: string
+    botFolder: string
+    botName: string
+    projectName: string
+    repoPath?: string
+    host?: string
+    templateSlug?: string
+  }): Promise<void> {
+    const pack = packsBySlug.get(args.packSlug)
+    const status = packStatus.get(args.packSlug)
+    if (!pack && !status) return
+    const packDir = pack?.dir ?? localPackDir(args.packSlug)
+    const packUrl = pack?.url ?? status?.url ?? ''
+    const current = readPackMeta(packDir, args.packSlug)
+    const nextLinks = {
+      ...(current.botProjectLinks ?? {}),
+      [args.botFolder]: {
+        projectName: args.projectName,
+        ...(args.repoPath ? { repoPath: args.repoPath } : {}),
+        ...(args.host ? { host: args.host } : {}),
+        botName: args.botName,
+        ...(args.templateSlug ? { templateSlug: args.templateSlug } : {})
+      }
+    }
+    await savePackMeta({
+      packDir,
+      packSlug: args.packSlug,
+      packUrl,
+      patch: { botProjectLinks: nextLinks },
+      commitMsg: `Link bot ${args.botName} to project ${args.projectName}`
+    }).catch(() => undefined)
+  }
+
+  function stopCaptainWatcher(): void {
+    if (activeCaptainWatchTimer) {
+      clearInterval(activeCaptainWatchTimer)
+      activeCaptainWatchTimer = null
+    }
+  }
+
+  async function tryAutoSyncPendingCaptain(): Promise<boolean> {
+    if (!pendingCaptain) return false
+    const wanted = pendingCaptain
+    const installed = listInstalledOrcaBots()
+    const expectedSlug = slugify(wanted.botName)
+    const matched = installed.find(
+      (b) =>
+        b.name.toLowerCase() === wanted.botName.toLowerCase() ||
+        b.folder.toLowerCase() === expectedSlug ||
+        (wanted.projectName && b.folder.toLowerCase().includes(slugify(wanted.projectName)))
+    )
+    if (!matched) {
+      // Stop watching after 10 minutes to avoid dangling timers.
+      if (Date.now() - wanted.createdAt > 10 * 60_000) {
+        pendingCaptain = null
+        stopCaptainWatcher()
+        publishSnapshot()
+      }
+      return false
+    }
+
+    const template = botsBySlug.get(slugify(wanted.templateSlug)) ?? listBots()[0]
+    if (!template) return false
+    const packDir = localPackDir(template.packSlug)
+    if (!existsSync(packDir)) return false
+
+    const botOverride: PackBot = {
+      ...template,
+      name: wanted.botName,
+      harness: wanted.harness,
+      ...(wanted.model ? { model: wanted.model } : {}),
+      ...(wanted.effort ? { effort: wanted.effort } : {}),
+      ...(wanted.maxParallelWorkers ? { maxParallelWorkers: wanted.maxParallelWorkers } : {}),
+      skills: wanted.skills,
+      automations: wanted.automations,
+      soul: wanted.soul
+    }
+    const res = syncPackBotToHome({
+      bot: botOverride,
+      botHomeDir: matched.folderPath,
+      botName: matched.name,
+      packDir,
+      project: { name: wanted.projectName, ...(wanted.repoPath ? { path: wanted.repoPath } : {}) },
+      agents: listAgents()
+    })
+    await syncBotAutomations({
+      bot: botOverride,
+      botName: matched.name,
+      botId: matched.id,
+      botAgent: matched.agent,
+      project: { name: wanted.projectName, ...(wanted.repoPath ? { path: wanted.repoPath } : {}) }
+    }).catch(() => undefined)
+    await recordBotProjectLinkInPack({
+      packSlug: template.packSlug,
+      botFolder: matched.folder,
+      botName: matched.name,
+      projectName: wanted.projectName,
+      repoPath: wanted.repoPath,
+      host: wanted.host,
+      templateSlug: template.slug
+    })
+    pendingCaptain = null
+    stopCaptainWatcher()
+    orca.log(`Auto-synced new Captain "${matched.name}" for project ${wanted.projectName}: ${res.message}`)
+    publishSnapshot()
+    scheduleFleetRefresh(100)
+    await orca.host
+      .call('notifications.show', {
+        title: `Captain synced: ${matched.name}`,
+        body: `Applied SOUL.md, skills, settings, and automations for ${wanted.projectName}.`
+      })
+      .catch(() => undefined)
+    return true
+  }
+
   orca.panels.handle('packs.createProjectBot', async (req) => handleSyncOrCreateBot(req))
-  orca.panels.handle('packs.syncBot', async (req) => handleSyncOrCreateBot(req))
+  orca.panels.handle('packs.syncBot', async (req) => {
+    const res = await handleSyncOrCreateBot(req)
+    if (res.synced && res.botFolder) {
+      const bot = botsBySlug.get(slugify(req.slug))
+      const proj = await resolveProjectContext(req.projectName)
+      if (bot && proj.projectName) {
+        await recordBotProjectLinkInPack({
+          packSlug: bot.packSlug,
+          botFolder: basename(res.botFolder),
+          botName: res.suggestedName,
+          projectName: proj.projectName,
+          repoPath: proj.repoPath,
+          host: hostname(),
+          templateSlug: bot.slug
+        })
+      }
+    }
+    return res
+  })
+  orca.panels.handle('packs.prepareProjectCaptain', async (req) => {
+    const cleanProject = req.projectName.trim()
+    if (!cleanProject) throw new Error('Select a project first.')
+    const botName = req.botName.trim() || `Captain (${cleanProject})`
+    pendingCaptain = {
+      botName,
+      templateSlug: req.templateSlug || 'captain',
+      projectName: cleanProject,
+      ...(req.repoPath ? { repoPath: req.repoPath } : {}),
+      host: req.host || hostname(),
+      harness: req.harness || 'claude',
+      ...(req.model ? { model: req.model } : {}),
+      ...(req.effort ? { effort: req.effort } : {}),
+      ...(req.maxParallelWorkers ? { maxParallelWorkers: req.maxParallelWorkers } : {}),
+      skills: req.skills,
+      automations: req.automations,
+      soul: req.soul,
+      createdAt: Date.now()
+    }
+    // If a matching bot already exists, sync it immediately with zero extra steps.
+    const syncedNow = await tryAutoSyncPendingCaptain()
+    if (syncedNow) {
+      return {
+        snapshot: buildSnapshot(),
+        syncedImmediately: true,
+        existingBotName: botName,
+        message: `Synced existing Captain "${botName}" for ${cleanProject}.`
+      }
+    }
+    // Otherwise watch ~/.orca/bots every 2s so the moment JJ creates it in Orca's New bot dialog, it syncs automatically.
+    stopCaptainWatcher()
+    activeCaptainWatchTimer = setInterval(() => {
+      if (disposed || !pendingCaptain) {
+        stopCaptainWatcher()
+        return
+      }
+      void tryAutoSyncPendingCaptain()
+    }, 2000)
+    activeCaptainWatchTimer.unref?.()
+    publishSnapshot()
+    return {
+      snapshot: buildSnapshot(),
+      syncedImmediately: false,
+      message:
+        `Watching ~/.orca/bots for "${botName}". Click New bot in Orca's Bots sidebar, enter Name: "${botName}" and Agent: "${req.harness}", and press Create — SOUL.md, skills, settings, and automations will sync automatically.`
+    }
+  })
+  orca.panels.handle('packs.cancelPendingCaptain', () => {
+    pendingCaptain = null
+    stopCaptainWatcher()
+    publishSnapshot()
+    return buildSnapshot()
+  })
   orca.panels.handle('packs.workspaceRecords', (req) => ({
     host: hostname(),
     records: listWorkspaceRecords({
@@ -1635,8 +2058,47 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     })
   }))
 
+  // Fleet RPC bridge.
+  orca.panels.handle('fleet.state', () => {
+    if (fleetSnapshot.updatedAt === 0) {
+      scheduleFleetRefresh(50)
+    }
+    return fleetSnapshot
+  })
+  orca.panels.handle('fleet.refresh', () => refreshFleetSnapshot())
+  orca.panels.handle('fleet.setSummaryOpen', ({ open }) => {
+    fleetSnapshot = { ...fleetSnapshot, summaryPopoverOpen: Boolean(open) }
+    publishFleetSnapshot()
+    return fleetSnapshot
+  })
+  orca.panels.handle('fleet.openThread', async (req) => {
+    if (fleetWorkspacesById.size === 0) {
+      await refreshWorkspaces(1200)
+    }
+    return openFleetWorkerThread({
+      req,
+      workspaces: [...fleetWorkspacesById.values()],
+      focusTerminal: orca.host.has('terminal.focus')
+        ? (terminalId) => orca.host.call('terminal.focus', { terminalId })
+        : undefined,
+      openWorkspace: orca.host.has('workspace.open')
+        ? (workspaceId) => orca.host.call('workspace.open', { workspaceId })
+        : undefined
+    })
+  })
+  orca.panels.handle('fleet.answerGate', async (req) => {
+    const res = await resolveFleetGate({ req })
+    const updated = await refreshFleetSnapshot()
+    orca.log(res.message)
+    return {
+      resolved: res.resolved,
+      snapshot: updated,
+      message: res.message
+    }
+  })
+
   // Command palette entries.
-  orca.commands.register('open-panel', async () => {
+  async function openPacksPanelWindow(): Promise<boolean> {
     const candidates = [
       'orca',
       '/Applications/Orca.app/Contents/Resources/bin/orca',
@@ -1648,16 +2110,33 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         await execFileAsync(bin, ['plugin', 'open', 'local.agent-packs', '--panel', 'packs'], {
           timeout: 5000
         })
-        return { opened: true }
+        return true
       } catch {
         // Try next candidate.
       }
     }
-    await orca.host.call('notifications.show', {
-      title: 'Agent Packs',
-      body: 'Open the Agent Packs tab in the right sidebar activity bar.'
-    })
-    return { opened: false }
+    return false
+  }
+
+  orca.commands.register('open-panel', async () => {
+    const opened = await openPacksPanelWindow()
+    if (!opened) {
+      await orca.host.call('notifications.show', {
+        title: 'Agent Packs',
+        body: 'Open the Agent Packs tab in the right sidebar activity bar.'
+      })
+    }
+    return { opened }
+  })
+  orca.commands.register('open-fleet-summary', async () => {
+    const nextOpen = !fleetSnapshot.summaryPopoverOpen
+    fleetSnapshot = { ...fleetSnapshot, summaryPopoverOpen: nextOpen }
+    publishFleetSnapshot()
+    if (nextOpen) {
+      await openPacksPanelWindow()
+      void refreshFleetSnapshot()
+    }
+    return { summaryPopoverOpen: nextOpen }
   })
   orca.commands.register('sync-packs', async () => {
     const snap = await syncConfiguredPacks()
@@ -1738,14 +2217,21 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return { launched: true, ...launched }
   })
 
-  // Background warmup (never blocks activate) + periodic multi-device sync.
+  // Background warmup (never blocks activate) + periodic multi-device sync + slow Fleet safety refresh.
   void refreshWorkspaces()
-  void syncConfiguredPacks()
+  void syncConfiguredPacks().then(() => {
+    if (!disposed) void refreshFleetSnapshot()
+  })
   activePeriodicTimer = setInterval(() => {
     if (disposed) return
     void syncConfiguredPacks()
   }, PERIODIC_SYNC_INTERVAL_MS)
   activePeriodicTimer.unref?.()
+  activeFleetTimer = setInterval(() => {
+    if (disposed) return
+    void refreshFleetSnapshot()
+  }, FLEET_SAFETY_REFRESH_MS)
+  activeFleetTimer.unref?.()
 }
 
 export function deactivate(): void {

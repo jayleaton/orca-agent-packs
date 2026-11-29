@@ -6,10 +6,22 @@ const EMPTY_STATE = {
   agents: [],
   bots: [],
   installedBots: [],
+  projects: [],
+  pendingCaptain: null,
   workspaceRecords: [],
   syncing: false,
   selectedAgentSlug: null,
   activeWorkspace: null
+}
+
+const EMPTY_FLEET = {
+  updatedAt: 0,
+  counts: { running: 0, needsYou: 0, waiting: 0, doneToday: 0 },
+  bots: [],
+  hosts: [],
+  quotaWarnings: [],
+  packDrifts: [],
+  summaryPopoverOpen: false
 }
 
 const LOADED_STATE = {
@@ -28,25 +40,12 @@ const LOADED_STATE = {
       botCount: 1,
       skillCount: 3,
       skills: ['diagnose', 'github-git', 'principle-prove-it-works'],
-      hasLocalChanges: true,
-      pendingSyncCount: 1,
-      pendingSyncItems: ['agent:doug'],
-      upstreamUrl: 'https://github.com/acme/starter-pack.git',
+      hasLocalChanges: false,
+      pendingSyncCount: 0,
       updatePolicy: 'notify' as const,
-      pinnedAgents: ['cody'],
+      pinnedAgents: [],
       pinnedBots: [],
-      upstreamHeadSha: 'f9e8d7c',
-      upstreamUpdates: [
-        {
-          path: 'agents/doug/agent.md',
-          status: 'M' as const,
-          itemKind: 'agent' as const,
-          itemSlug: 'doug',
-          pinned: false,
-          hasConflict: false,
-          diff: '@@ -1,3 +1,3 @@\n-effort: medium\n+effort: high'
-        }
-      ]
+      upstreamUpdates: []
     }
   ],
   agents: [
@@ -63,10 +62,10 @@ const LOADED_STATE = {
       mcpServers: [],
       packSlug: 'jayleaton-agent-pack',
       packUrl: 'https://github.com/jayleaton/agent-pack.git',
-      instructions: 'Senior software architect & engineer. Work with full autonomy.',
-      instructionsPreview: 'Senior software architect & engineer. Work with full autonomy.',
+      instructions: 'Senior software architect & engineer.',
+      instructionsPreview: 'Senior software architect & engineer.',
       hasLocalChanges: false,
-      pinned: true
+      pinned: false
     },
     {
       slug: 'doug',
@@ -77,13 +76,13 @@ const LOADED_STATE = {
       effort: 'medium',
       fallbacks: [],
       skills: ['principle-prove-it-works', 'diagnose'],
-      mcp: { docs: { command: 'npx', args: ['-y', '@example/docs-mcp'] } },
-      mcpServers: ['docs'],
+      mcp: {},
+      mcpServers: [],
       packSlug: 'jayleaton-agent-pack',
       packUrl: 'https://github.com/jayleaton/agent-pack.git',
       instructions: 'Senior software architect & engineer.',
       instructionsPreview: 'Senior software architect & engineer.',
-      hasLocalChanges: true,
+      hasLocalChanges: false,
       pinned: false
     }
   ],
@@ -91,10 +90,11 @@ const LOADED_STATE = {
     {
       slug: 'captain',
       name: 'Captain',
-      description: 'Per-project Orca orchestrator keeping workers running 24/7.',
+      description: 'Per-project Orca coordinator.',
       harness: 'claude',
       model: 'claude-opus-5-5',
-      effort: 'high',
+      effort: 'medium',
+      maxParallelWorkers: 15,
       skills: ['principle-prove-it-works', 'diagnose', 'github-git'],
       automations: [],
       packSlug: 'jayleaton-agent-pack',
@@ -112,52 +112,148 @@ const LOADED_STATE = {
       folder: 'captain-orca-agent-packs',
       folderPath: '/Users/me/.orca/bots/captain-orca-agent-packs',
       agent: 'claude',
-      soulPreview: 'You are Captain for orca-agent-packs.'
+      soulPreview: 'You are Captain for orca-agent-packs.',
+      syncedBotSlug: 'captain',
+      syncedProject: 'orca-agent-packs',
+      linkedProject: 'orca-agent-packs',
+      linkedHost: 'Studio-01'
     }
   ],
-  workspaceRecords: [
+  projects: [
     {
-      workspaceName: 'cody-demo',
-      workspacePath: '/Users/me/orca/workspaces/orca-agent-packs/cody-demo',
-      host: 'studio-01',
-      mode: 'chat-provision' as const,
-      agentSlug: 'cody',
-      agentName: 'Cody',
-      packSlug: 'jayleaton-agent-pack',
-      harness: 'antigravity',
-      requestedModel: 'gemini-4-neon',
-      requestedEffort: 'high',
-      skillsDir: '.agents/skills',
-      skills: ['diagnose', 'github-git', 'principle-prove-it-works'],
-      instructionsFile: '.agents/rules/agent-pack.md',
-      envVarsConfigured: [],
-      envNote: 'antigravity does not read arbitrary shell env vars from workspace config in Chat UI mode; see .orca-pack-record.json',
-      recordedAt: '2026-11-29T12:00:00.000Z',
-      updatedAt: '2026-11-29T12:00:00.000Z'
+      id: 'proj-1',
+      name: 'orca-agent-packs',
+      path: '/Users/studio-01/Documents/projects/orca-agent-packs',
+      host: 'Studio-01',
+      hostId: 'local',
+      kind: 'git' as const
     }
   ],
+  pendingCaptain: null,
+  workspaceRecords: [],
   syncing: false,
   selectedAgentSlug: 'cody',
-  activeWorkspace: {
-    id: 'wt-1',
-    name: 'cody-demo',
-    branch: 'cody-demo',
-    projectName: 'orca-agent-packs',
-    matchedAgentSlug: 'cody'
-  }
+  activeWorkspace: null
+}
+
+const LOADED_FLEET = {
+  updatedAt: 1795930200000,
+  counts: { running: 2, needsYou: 1, waiting: 0, doneToday: 3 },
+  bots: [
+    {
+      botId: 'bot-1',
+      botName: 'Orca',
+      projectName: 'orca-agent-packs',
+      host: 'Studio-01',
+      environment: 'local',
+      activeWorkers: 2,
+      maxParallelWorkers: 15,
+      items: [
+        {
+          uid: 'item-2',
+          number: 2,
+          title: 'Fleet view proof & gate',
+          status: 'needs_you' as const,
+          environment: 'local',
+          botName: 'Orca',
+          gate: {
+            source: 'bot-item' as const,
+            itemNumber: 2,
+            botName: 'Orca',
+            environment: 'local',
+            prompt: 'Keep all 6 worker threads open after verification?',
+            options: [
+              { label: 'Keep open', recommended: true },
+              { label: 'Clean up now' }
+            ]
+          },
+          workers: [
+            {
+              id: 'ctx_1',
+              dispatchId: 'ctx_1',
+              agentSlug: 'cody',
+              agentName: 'Cody',
+              harness: 'antigravity',
+              worktreeName: 'cody-fleet-1',
+              workspaceId: 'repo::/ws/cody-fleet-1',
+              host: 'Studio-01',
+              environment: 'local',
+              state: 'running' as const,
+              startedAt: 1795930100000,
+              model: 'gemini-4-neon',
+              effort: 'high'
+            },
+            {
+              id: 'ctx_2',
+              dispatchId: 'ctx_2',
+              agentSlug: 'doug',
+              agentName: 'Doug',
+              harness: 'claude',
+              worktreeName: 'doug-fleet-pc',
+              workspaceId: 'repo::C:/ws/doug-fleet-pc',
+              host: 'desktop-pc',
+              environment: 'desktop-pc',
+              state: 'running' as const,
+              startedAt: 1795930110000,
+              model: 'claude-opus-5-5',
+              effort: 'medium'
+            }
+          ],
+          updatedAt: 1795930190000
+        }
+      ]
+    }
+  ],
+  hosts: [
+    {
+      id: 'local',
+      name: 'Studio-01',
+      isLocal: true,
+      reachable: true,
+      orcaWindowOpen: true,
+      runningWorkers: 1,
+      maxSlots: 15,
+      localhostOnlyWarning: false,
+      listenSummary: '*:6768 (LAN)',
+      packCommitSha: '8e35e9e'
+    },
+    {
+      id: 'desktop-pc',
+      name: 'desktop-pc',
+      isLocal: false,
+      reachable: true,
+      orcaWindowOpen: true,
+      runningWorkers: 1,
+      maxSlots: 15,
+      packCommitSha: '8e35e9e'
+    }
+  ],
+  quotaWarnings: [],
+  packDrifts: [
+    {
+      packSlug: 'jayleaton-agent-pack',
+      localSha: '8e35e9e',
+      remoteSha: '8e35e9e',
+      remoteHost: 'desktop-pc',
+      drifted: false
+    }
+  ],
+  summaryPopoverOpen: true
 }
 
 export default defineCheck({
   empty: {
     requests: {
       'packs.state': EMPTY_STATE,
-      'packs.panelOpened': EMPTY_STATE
+      'packs.panelOpened': EMPTY_STATE,
+      'fleet.state': EMPTY_FLEET
     }
   },
   loaded: {
     requests: {
       'packs.state': LOADED_STATE,
-      'packs.panelOpened': LOADED_STATE
+      'packs.panelOpened': LOADED_STATE,
+      'fleet.state': LOADED_FLEET
     }
   }
 })

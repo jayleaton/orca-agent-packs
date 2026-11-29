@@ -78,6 +78,34 @@ export interface InstalledOrcaBotSummary {
   syncedBotSlug?: string
   syncedPackSlug?: string
   syncedProject?: string
+  linkedProject?: string
+  linkedHost?: string
+  linkedRepoPath?: string
+}
+
+export interface OrcaProjectSummary {
+  id: string
+  name: string
+  path: string
+  host: string
+  hostId: string
+  kind: 'git' | 'folder'
+}
+
+export interface PendingCaptainSetup {
+  botName: string
+  templateSlug: string
+  projectName: string
+  repoPath?: string
+  host: string
+  harness: string
+  model?: string
+  effort?: string
+  maxParallelWorkers?: number
+  skills: string[]
+  automations: BotAutomationSpec[]
+  soul: string
+  createdAt: number
 }
 
 export interface PackSummary {
@@ -138,6 +166,8 @@ export interface PacksSnapshot {
   agents: PackAgentSummary[]
   bots: PackBotSummary[]
   installedBots: InstalledOrcaBotSummary[]
+  projects: OrcaProjectSummary[]
+  pendingCaptain: PendingCaptainSetup | null
   workspaceRecords: WorkspaceRecordEntry[]
   syncing: boolean
   selectedAgentSlug: string | null
@@ -224,6 +254,145 @@ export interface AcceptUpstreamResponse {
   skippedPinned: string[]
   conflictsRemaining: string[]
   pushed: boolean
+  message: string
+}
+
+export interface FleetCounts {
+  running: number
+  needsYou: number
+  waiting: number
+  doneToday: number
+}
+
+export interface FleetGateOption {
+  label: string
+  detail?: string
+  recommended?: boolean
+}
+
+export interface FleetGateQuestion {
+  source: 'bot-item' | 'orchestration-gate'
+  gateId?: string
+  itemNumber?: number
+  botName?: string
+  environment?: string
+  prompt: string
+  context?: string
+  options: FleetGateOption[]
+  threadWorkspaceId?: string
+  threadTerminalId?: string
+}
+
+export interface FleetWorkerRow {
+  id: string
+  dispatchId?: string
+  agentSlug: string
+  agentName: string
+  harness?: string
+  worktreeName: string
+  workspaceId?: string
+  workspacePath?: string
+  terminalId?: string
+  host: string
+  environment: string
+  state: 'running' | 'needs-you' | 'waiting' | 'done' | 'failed'
+  startedAt?: number
+  settledAt?: number
+  model?: string
+  effort?: string
+  observedSource?: string
+  note?: string
+}
+
+export interface FleetItemGroup {
+  uid: string
+  number?: number
+  title: string
+  status: 'in_progress' | 'needs_you' | 'waiting' | 'planned' | 'done' | 'canceled'
+  environment: string
+  botName: string
+  waitNote?: string
+  gate?: FleetGateQuestion
+  workers: FleetWorkerRow[]
+  updatedAt: number
+  closedAt?: number
+}
+
+export interface FleetBotGroup {
+  botId: string
+  botName: string
+  projectName?: string
+  host: string
+  environment: string
+  activeWorkers: number
+  maxParallelWorkers: number
+  items: FleetItemGroup[]
+}
+
+export interface FleetHostHealth {
+  id: string
+  name: string
+  isLocal: boolean
+  reachable: boolean
+  orcaWindowOpen: boolean
+  runningWorkers: number
+  maxSlots: number
+  localhostOnlyWarning?: boolean
+  listenSummary?: string
+  packCommitSha?: string
+  error?: string
+}
+
+export interface FleetQuotaWarning {
+  source: string
+  message: string
+  host?: string
+}
+
+export interface FleetPackDrift {
+  packSlug: string
+  localSha?: string
+  remoteSha?: string
+  remoteHost: string
+  drifted: boolean
+}
+
+export interface FleetSnapshot {
+  updatedAt: number
+  counts: FleetCounts
+  bots: FleetBotGroup[]
+  hosts: FleetHostHealth[]
+  quotaWarnings: FleetQuotaWarning[]
+  packDrifts: FleetPackDrift[]
+  summaryPopoverOpen: boolean
+}
+
+export interface OpenThreadRequest {
+  workspaceId?: string
+  terminalId?: string
+  worktreeName?: string
+  environment?: string
+  botName?: string
+}
+
+export interface OpenThreadResponse {
+  opened: boolean
+  method: string
+  message: string
+}
+
+export interface AnswerGateRequest {
+  source: 'bot-item' | 'orchestration-gate'
+  gateId?: string
+  itemNumber?: number
+  botName?: string
+  environment?: string
+  answer: string
+}
+
+export interface AnswerGateResponse {
+  resolved: boolean
+  snapshot: FleetSnapshot
   message: string
 }
 
@@ -323,6 +492,32 @@ declare module 'orca' {
       input: { slug: string; projectName?: string }
       output: SyncBotActionResponse
     }
+    'packs.prepareProjectCaptain': {
+      input: {
+        templateSlug: string
+        botName: string
+        projectName: string
+        repoPath?: string
+        host?: string
+        harness: string
+        model?: string
+        effort?: string
+        maxParallelWorkers?: number
+        skills: string[]
+        automations: BotAutomationSpec[]
+        soul: string
+      }
+      output: {
+        snapshot: PacksSnapshot
+        syncedImmediately: boolean
+        existingBotName?: string
+        message: string
+      }
+    }
+    'packs.cancelPendingCaptain': {
+      input?: Record<string, never>
+      output: PacksSnapshot
+    }
     'packs.syncBot': {
       input: { slug: string; botFolder?: string; projectName?: string }
       output: SyncBotActionResponse
@@ -331,8 +526,29 @@ declare module 'orca' {
       input?: { workspacePath?: string; limit?: number }
       output: { host: string; records: WorkspaceRecordEntry[] }
     }
+    'fleet.state': {
+      input?: Record<string, never>
+      output: FleetSnapshot
+    }
+    'fleet.refresh': {
+      input?: Record<string, never>
+      output: FleetSnapshot
+    }
+    'fleet.setSummaryOpen': {
+      input: { open: boolean }
+      output: FleetSnapshot
+    }
+    'fleet.openThread': {
+      input: OpenThreadRequest
+      output: OpenThreadResponse
+    }
+    'fleet.answerGate': {
+      input: AnswerGateRequest
+      output: AnswerGateResponse
+    }
   }
   interface PluginPanelEvents {
     'packs.updated': PacksSnapshot
+    'fleet.updated': FleetSnapshot
   }
 }
