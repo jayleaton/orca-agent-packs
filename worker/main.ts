@@ -37,6 +37,7 @@ import {
   findMatchingInstalledBot,
   listInstalledOrcaBots,
   orcaBotsRoot,
+  runOrcaCli,
   suggestedProjectBotName,
   syncBotAutomations,
   syncPackBotToHome
@@ -78,7 +79,9 @@ import {
 } from './workspace-records'
 
 const execFileAsync = promisify(execFile)
-const PERIODIC_SYNC_INTERVAL_MS = 2 * 60_000
+const PERIODIC_SYNC_INTERVAL_MS = 45_000
+const SYNC_WATCHDOG_MS = 90_000
+const SETTINGS_READ_TIMEOUT_MS = 5_000
 const FLEET_SAFETY_REFRESH_MS = 60_000
 const FLEET_EVENT_DEBOUNCE_MS = 600
 const WRITE_ACCESS_CACHE_MS = 10 * 60_000
@@ -202,6 +205,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   let syncing = false
   let inFlightSync: Promise<PacksSnapshot> | null = null
+  let inFlightSyncStartedAt = 0
   let syncQueued = false
   let lastFullSyncAt = 0
   let packUrlsText = ''
@@ -551,16 +555,23 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   async function readConfiguredPackUrls(): Promise<string[]> {
     try {
-      const raw = await orca.settings.get('packUrls')
+      const raw = await Promise.race([
+        orca.settings.get('packUrls'),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('settings.get(packUrls) timed out')), SETTINGS_READ_TIMEOUT_MS)
+        )
+      ])
       packUrlsText = typeof raw === 'string' ? raw : ''
       return parsePackUrls(raw)
     } catch {
-      return []
+      return parsePackUrls(packUrlsText)
     }
   }
 
   function syncIfStale(maxAgeMs = 15_000): Promise<PacksSnapshot> {
-    if (inFlightSync) return inFlightSync
+    if (inFlightSync && Date.now() - inFlightSyncStartedAt < SYNC_WATCHDOG_MS) {
+      return inFlightSync
+    }
     if (lastFullSyncAt > 0 && Date.now() - lastFullSyncAt < maxAgeMs) {
       return Promise.resolve(buildSnapshot())
     }
@@ -569,19 +580,42 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   function syncConfiguredPacks(): Promise<PacksSnapshot> {
     if (inFlightSync) {
-      syncQueued = true
-      return inFlightSync.then(() => {
-        if (syncQueued) {
-          syncQueued = false
-          return syncConfiguredPacks()
-        }
+      const elapsed = Date.now() - inFlightSyncStartedAt
+      if (elapsed >= SYNC_WATCHDOG_MS) {
+        orca.log(
+          `Pack sync watchdog: previous sync exceeded ${Math.round(elapsed / 1000)}s; resetting in-flight lock and retrying without restart.`
+        )
+        inFlightSync = null
+        inFlightSyncStartedAt = 0
+        syncing = false
+        syncQueued = false
+      } else {
+        syncQueued = true
+        return inFlightSync.then(() => {
+          if (syncQueued) {
+            syncQueued = false
+            return syncConfiguredPacks()
+          }
+          return buildSnapshot()
+        })
+      }
+    }
+    const startedAt = Date.now()
+    inFlightSyncStartedAt = startedAt
+    const runPromise = runSyncConfiguredPacks()
+      .catch((error) => {
+        syncing = false
+        orca.log(`Pack sync failed: ${error instanceof Error ? error.message : String(error)}`)
         return buildSnapshot()
       })
-    }
-    inFlightSync = runSyncConfiguredPacks().finally(() => {
-      inFlightSync = null
-    })
-    return inFlightSync
+      .finally(() => {
+        if (inFlightSync === runPromise) {
+          inFlightSync = null
+          inFlightSyncStartedAt = 0
+        }
+      })
+    inFlightSync = runPromise
+    return runPromise
   }
 
   async function runSyncConfiguredPacks(): Promise<PacksSnapshot> {
@@ -2057,21 +2091,27 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const body =
         `Bot "${matched.name}" (folder=${matched.folder}, id=${matched.id}) has been created and synced from template "${template.slug}"` +
         `${scopeLabel}${commitInfo}. Proceed with post-create verification now.`
-      void execFileAsync(
-        'orca',
-        [
-          'orchestration',
-          'send',
-          '--to',
-          `bot:${targetBot}`,
-          '--subject',
-          `Bot synced: ${matched.name}`,
-          '--body',
-          body,
-          '--json'
-        ],
-        { timeout: 10_000 }
-      ).catch(() => undefined)
+      void runOrcaCli([
+        'orchestration',
+        'send',
+        '--to',
+        `bot:${targetBot}`,
+        '--type',
+        'handoff',
+        '--subject',
+        `Bot synced: ${matched.name}`,
+        '--body',
+        body,
+        '--json'
+      ])
+        .then(() => {
+          orca.log(`Notified bot "${targetBot}" that "${matched.name}" finished syncing.`)
+        })
+        .catch((error) => {
+          orca.log(
+            `Failed to notify bot "${targetBot}" after syncing "${matched.name}": ${error instanceof Error ? error.message : String(error)}`
+          )
+        })
     }
     return true
   }
