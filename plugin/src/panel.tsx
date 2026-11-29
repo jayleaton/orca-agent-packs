@@ -2074,14 +2074,15 @@ function FleetTab({
                         {item.workers.length > 0 ? (
                           <List label={`Workers for ${item.title}`}>
                             {item.workers.map((w) => {
-                              const harnessPart = w.harness ? `${w.harness}` : ''
+                              const harnessPart = w.harness?.trim() || ''
                               const modelBase = w.model
                                 ? `${harnessPart ? `${harnessPart}/` : ''}${w.model}${w.effort ? ` · ${w.effort}` : ''}`
-                                : harnessPart || 'unknown'
-                              const modelPart =
-                                w.actualSource === 'configured'
+                                : harnessPart
+                              const modelPart = modelBase
+                                ? w.actualSource === 'configured'
                                   ? `${modelBase} (configured)`
                                   : modelBase
+                                : ''
                               const elapsed =
                                 w.settledAt || (w.state !== 'failed' && w.state !== 'done')
                                   ? formatElapsed(w.startedAt, w.settledAt)
@@ -2091,7 +2092,7 @@ function FleetTab({
                                 w.worktreeName,
                                 w.host,
                                 ...(elapsed ? [elapsed] : []),
-                                modelPart,
+                                ...(modelPart ? [modelPart] : []),
                                 ...(w.note ? [w.note] : [])
                               ]
                               const desc = descParts.join(' · ')

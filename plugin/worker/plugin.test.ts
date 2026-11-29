@@ -2504,3 +2504,163 @@ test('pending bot project links survive failed pushes and auto-retry on next syn
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('Fleet merges sparse server_record with execution host worker-show and never emits configured unknown', async () => {
+  const tmpHome = mkdtempSync(join(tmpdir(), 'orca-fleet-actuals-'))
+  const nowMs = Date.now()
+  try {
+    const fakeRunOrca = async (args: string[]): Promise<string> => {
+      if (args[0] === 'bot' && args[1] === 'list') {
+        return JSON.stringify({
+          ok: true,
+          result: { bots: [{ id: 'bot-orca', name: 'Orca', agent: 'claude' }] }
+        })
+      }
+      if (args[0] === 'environment' && args[1] === 'list') {
+        return JSON.stringify({
+          ok: true,
+          result: { environments: [{ id: 'env-dev', name: 'dev-box' }] }
+        })
+      }
+      if (args[0] === 'status') {
+        return JSON.stringify({
+          ok: true,
+          result: { app: { running: true, desktopWindowStatus: 'available' }, runtime: { reachable: true } }
+        })
+      }
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+        return JSON.stringify({
+          ok: true,
+          result: {
+            items: [
+              {
+                uid: 'item-6',
+                number: 6,
+                title: 'dev-box proof worker',
+                status: 'done',
+                updatedAt: nowMs - 5000,
+                createdAt: nowMs - 10_000,
+                closedAt: nowMs - 1000,
+                links: [
+                  {
+                    kind: 'dispatch',
+                    ref: 'ctx_devbox_6',
+                    title: 'Proof check',
+                    state: 'completed',
+                    host: null,
+                    startedAt: nowMs - 9000,
+                    settledAt: nowMs - 2000
+                  },
+                  {
+                    kind: 'dispatch',
+                    ref: 'ctx_generic_harness',
+                    title: 'Generic worker',
+                    state: 'completed',
+                    host: null,
+                    startedAt: nowMs - 8000,
+                    settledAt: nowMs - 2000
+                  },
+                  {
+                    kind: 'dispatch',
+                    ref: 'ctx_unreachable_3rd_hop',
+                    title: 'Unreachable worker',
+                    state: 'completed',
+                    host: 'offline-box',
+                    startedAt: nowMs - 7000,
+                    settledAt: nowMs - 2000
+                  }
+                ]
+              }
+            ]
+          }
+        })
+      }
+      if (args[0] === 'orchestration' && args[1] === 'worker-show') {
+        const dispatchId = args[args.indexOf('--dispatch') + 1]
+        const envIdx = args.indexOf('--environment')
+        const envName = envIdx >= 0 ? args[envIdx + 1] : 'local'
+        if (dispatchId === 'ctx_devbox_6' && envName === 'local') {
+          return JSON.stringify({
+            ok: true,
+            result: {
+              dispatch: { id: 'ctx_devbox_6', status: 'completed' },
+              worker: { state: 'succeeded', stage: 'server_record', worktreeId: null },
+              projection: null,
+              server: { name: 'dev-box' }
+            }
+          })
+        }
+        if (dispatchId === 'ctx_devbox_6' && envName === 'dev-box') {
+          return JSON.stringify({
+            ok: true,
+            result: {
+              dispatch: { id: 'ctx_devbox_6', status: 'completed' },
+              worker: {
+                state: 'succeeded',
+                worktreeId: 'repo::/home/u/orca/workspaces/orca-agent-packs/proof-devbox-fleet',
+                startOptions: {
+                  name: 'proof-devbox-fleet',
+                  agent: 'claude',
+                  launch: { effective: { agent: 'claude', model: 'claude-haiku-5-5', effort: null } }
+                }
+              }
+            }
+          })
+        }
+        if (dispatchId === 'ctx_generic_harness') {
+          return JSON.stringify({
+            ok: true,
+            result: {
+              dispatch: { id: 'ctx_generic_harness', status: 'completed' },
+              worker: { state: 'succeeded', startOptions: { name: 'misc-task', agent: 'codex' } }
+            }
+          })
+        }
+        if (dispatchId === 'ctx_unreachable_3rd_hop' && envName === 'local') {
+          return JSON.stringify({
+            ok: true,
+            result: {
+              dispatch: { id: 'ctx_unreachable_3rd_hop', status: 'completed' },
+              worker: { state: 'succeeded', stage: 'server_record', worktreeId: null },
+              projection: null
+            }
+          })
+        }
+        return JSON.stringify({ ok: false, error: { message: 'unreachable' } })
+      }
+      return JSON.stringify({ ok: true, result: { workers: [], worktrees: [], lines: [] } })
+    }
+
+    const fleet = await collectFleetSnapshot({
+      packs: [],
+      agents: [],
+      packBots: [],
+      installedBots: [],
+      workspaces: [],
+      summaryPopoverOpen: false,
+      localHostName: 'Studio-01',
+      nowMs,
+      home: tmpHome,
+      runOrca: fakeRunOrca,
+      checkLocalListen: async () => ({ localhostOnly: false, summary: '*:6768' })
+    })
+    const workers = fleet.bots[0]?.items[0]?.workers ?? []
+    const devboxW = workers.find((w) => w.dispatchId === 'ctx_devbox_6')
+    assert.equal(devboxW?.harness, 'claude')
+    assert.equal(devboxW?.model, 'claude-haiku-5-5')
+    assert.equal(devboxW?.actualSource, 'launch-effective')
+    assert.equal(devboxW?.worktreeName, 'proof-devbox-fleet')
+
+    const genericW = workers.find((w) => w.dispatchId === 'ctx_generic_harness')
+    assert.equal(genericW?.harness, 'codex')
+    assert.equal(genericW?.model, undefined)
+    assert.equal(genericW?.actualSource, 'launch-effective')
+
+    const thirdHopW = workers.find((w) => w.dispatchId === 'ctx_unreachable_3rd_hop')
+    assert.equal(thirdHopW?.harness, undefined)
+    assert.equal(thirdHopW?.model, undefined)
+    assert.equal(thirdHopW?.actualSource, undefined)
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true })
+  }
+})
