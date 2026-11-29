@@ -334,6 +334,7 @@ export interface FleetWorkerRow {
   configuredEffort?: string
   mismatchWarning?: string
   note?: string
+  dispatchCount?: number
 }
 
 export interface FleetItemGroup {
@@ -350,6 +351,13 @@ export interface FleetItemGroup {
   closedAt?: number
 }
 
+export interface FleetBotCounts {
+  running: number
+  waiting: number
+  needsYou: number
+  failed: number
+}
+
 export interface FleetBotGroup {
   botId: string
   botName: string
@@ -358,6 +366,7 @@ export interface FleetBotGroup {
   environment: string
   activeWorkers: number
   maxParallelWorkers: number
+  counts?: FleetBotCounts
   items: FleetItemGroup[]
 }
 
@@ -397,6 +406,7 @@ export interface FleetSnapshot {
   quotaWarnings: FleetQuotaWarning[]
   packDrifts: FleetPackDrift[]
   summaryPopoverOpen: boolean
+  defaultExpandedBotIds?: string[]
 }
 
 export interface OpenThreadRequest {

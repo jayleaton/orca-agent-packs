@@ -54,6 +54,7 @@ import {
 } from './bot-intent'
 import {
   collectFleetSnapshot,
+  dedupeWorkerRows,
   formatFleetStatusBar,
   openFleetWorkerThread,
   parseRemotePluginLogs,
@@ -2660,6 +2661,128 @@ test('Fleet merges sparse server_record with execution host worker-show and neve
     assert.equal(thirdHopW?.harness, undefined)
     assert.equal(thirdHopW?.model, undefined)
     assert.equal(thirdHopW?.actualSource, undefined)
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true })
+  }
+})
+
+test('Fleet deduplicates repeated dispatches of the same worker, caps history at 5, and excludes closed failures from active Failed count', async () => {
+  const deduped = dedupeWorkerRows([
+    {
+      id: 'ctx_1',
+      dispatchId: 'ctx_1',
+      agentSlug: 'cody',
+      agentName: 'Cody',
+      worktreeName: 'cody-fleet-proof',
+      workspaceId: 'repo::/ws/cody-fleet-proof',
+      host: 'Studio-01',
+      environment: 'local',
+      state: 'done',
+      settledAt: 1000
+    },
+    {
+      id: 'ctx_2',
+      dispatchId: 'ctx_2',
+      agentSlug: 'cody',
+      agentName: 'Cody',
+      harness: 'antigravity',
+      model: 'gemini-4-neon',
+      worktreeName: 'cody-fleet-proof',
+      workspaceId: 'repo::/ws/cody-fleet-proof',
+      host: 'Studio-01',
+      environment: 'local',
+      state: 'running',
+      startedAt: 2000
+    },
+    {
+      id: 'ctx_3',
+      dispatchId: 'ctx_3',
+      agentSlug: 'cody',
+      agentName: 'Cody',
+      worktreeName: 'cody-fleet-proof',
+      workspaceId: 'repo::/ws/cody-fleet-proof',
+      host: 'Studio-01',
+      environment: 'local',
+      state: 'done',
+      settledAt: 1500
+    }
+  ])
+  assert.equal(deduped.length, 1)
+  assert.equal(deduped[0].dispatchId, 'ctx_2')
+  assert.equal(deduped[0].state, 'running')
+  assert.equal(deduped[0].dispatchCount, 3)
+
+  const tmpHome = mkdtempSync(join(tmpdir(), 'orca-fleet-overview-'))
+  const nowMs = Date.now()
+  try {
+    const historyItems = Array.from({ length: 7 }, (_, i) => ({
+      uid: `done-${i}`,
+      number: i + 1,
+      title: `Done item ${i + 1}`,
+      status: 'done',
+      updatedAt: nowMs - (7 - i) * 1000,
+      createdAt: nowMs - 20_000,
+      closedAt: nowMs - (7 - i) * 1000,
+      links:
+        i === 0
+          ? [
+              {
+                kind: 'dispatch',
+                ref: 'ctx_old_fail',
+                title: 'Old failed proof',
+                state: 'failed',
+                host: null,
+                startedAt: nowMs - 19_000,
+                settledAt: nowMs - 18_000
+              }
+            ]
+          : []
+    }))
+    const fakeRunOrca = async (args: string[]): Promise<string> => {
+      if (args[0] === 'bot' && args[1] === 'list') {
+        return JSON.stringify({
+          ok: true,
+          result: {
+            bots: [
+              {
+                id: 'bot-1',
+                name: 'Orca',
+                agent: 'claude',
+                specialty: 'Project Captain for `orca-agent-packs` (/repo).',
+                server: { name: 'studio-01', on: 'studio-01' }
+              }
+            ]
+          }
+        })
+      }
+      if (args[0] === 'environment' && args[1] === 'list') {
+        return JSON.stringify({ ok: true, result: { environments: [{ id: 'e1', name: 'studio-01' }] } })
+      }
+      if (args[0] === 'status') {
+        return JSON.stringify({ ok: true, result: { app: { running: true, desktopWindowStatus: 'available' }, runtime: { reachable: true } } })
+      }
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+        return JSON.stringify({ ok: true, result: { items: historyItems } })
+      }
+      return JSON.stringify({ ok: true, result: { workers: [], worktrees: [], lines: [] } })
+    }
+    const fleet = await collectFleetSnapshot({
+      packs: [],
+      agents: [],
+      packBots: [],
+      installedBots: [],
+      workspaces: [],
+      summaryPopoverOpen: false,
+      localHostName: 'desktop-pc',
+      nowMs,
+      home: tmpHome,
+      runOrca: fakeRunOrca,
+      checkLocalListen: async () => ({ localhostOnly: false, summary: '*:6768' })
+    })
+    assert.equal(fleet.bots[0]?.projectName, 'orca-agent-packs')
+    assert.equal(fleet.bots[0]?.items.length, 5)
+    assert.equal(fleet.counts.failed, 0)
+    assert.equal(fleet.bots[0]?.counts?.failed, 0)
   } finally {
     rmSync(tmpHome, { recursive: true, force: true })
   }
