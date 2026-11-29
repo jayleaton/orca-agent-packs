@@ -1,0 +1,100 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "agent-packs",
+  "name": "Agent Packs",
+  "version": "0.1.0",
+  "description": "Define named agents, instructions, skills, and MCP servers as Git repository packs and run them in any Orca workspace on any host.",
+  "license": "MIT",
+  "repository": "https://github.com/jayleaton/orca-agent-packs",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "pluginApi": 1,
+  "main": "worker/main.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "packs",
+        "title": "Agent Packs",
+        "icon": "package",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [
+      {
+        "id": "launch-from-pack",
+        "title": "Launch agent from pack…",
+        "when": "workspace"
+      },
+      {
+        "id": "sync-packs",
+        "title": "Sync agent packs",
+        "when": "global"
+      }
+    ],
+    "events": [
+      {
+        "on": "workspace.created"
+      },
+      {
+        "on": "workspace.removed"
+      },
+      {
+        "on": "workspace.changed"
+      }
+    ],
+    "hooks": [
+      {
+        "event": "workspace.create.before"
+      },
+      {
+        "event": "workspace.create.after"
+      },
+      {
+        "event": "agent.launch.before"
+      },
+      {
+        "event": "agent.prompt.before"
+      }
+    ],
+    "settings": [
+      {
+        "key": "packUrls",
+        "title": "Pack Git URLs",
+        "description": "One Git repository URL per line (HTTPS or SSH). Each pack is cloned to ~/.orca-packs/<pack> on the host that runs the agent.",
+        "type": "string",
+        "multiline": true,
+        "placeholder": "https://github.com/jayleaton/agent-pack.git",
+        "default": ""
+      },
+      {
+        "key": "defaultAgent",
+        "title": "Default pack agent",
+        "description": "Optional agent slug (for example: cody) used by the command palette when no agent is selected in the panel.",
+        "type": "string",
+        "placeholder": "cody",
+        "default": ""
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "agent:launch"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "notifications:show"
+    }
+  ]
+}
