@@ -53,6 +53,69 @@ function localMetaStorePath(home = homedir()): string {
   return join(localPacksBaseDir(home), '.pack-meta.json')
 }
 
+function pendingBotLinksStorePath(home = homedir()): string {
+  return join(localPacksBaseDir(home), '.pending-bot-links.json')
+}
+
+function readPendingBotLinksStore(
+  home = homedir()
+): Record<string, Record<string, BotProjectLinkRecord>> {
+  const p = pendingBotLinksStorePath(home)
+  if (!existsSync(p)) return {}
+  try {
+    const parsed = JSON.parse(readFileSync(p, 'utf8'))
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, Record<string, BotProjectLinkRecord>>
+    }
+  } catch {
+    // Ignore corrupt pending links cache.
+  }
+  return {}
+}
+
+function writePendingBotLinksStore(
+  store: Record<string, Record<string, BotProjectLinkRecord>>,
+  home = homedir()
+): void {
+  mkdirSync(localPacksBaseDir(home), { recursive: true })
+  writeFileSync(pendingBotLinksStorePath(home), `${JSON.stringify(store, null, 2)}\n`, 'utf8')
+}
+
+export function queuePendingBotProjectLink(
+  packSlug: string,
+  botFolder: string,
+  link: BotProjectLinkRecord,
+  home = homedir()
+): void {
+  const store = readPendingBotLinksStore(home)
+  store[packSlug] = { ...(store[packSlug] ?? {}), [botFolder]: link }
+  writePendingBotLinksStore(store, home)
+}
+
+export function clearPendingBotProjectLinks(
+  packSlug: string,
+  botFolders?: readonly string[],
+  home = homedir()
+): void {
+  const store = readPendingBotLinksStore(home)
+  const existing = store[packSlug]
+  if (!existing) return
+  if (!botFolders) {
+    delete store[packSlug]
+  } else {
+    for (const folder of botFolders) delete existing[folder]
+    if (Object.keys(existing).length === 0) delete store[packSlug]
+  }
+  writePendingBotLinksStore(store, home)
+}
+
+export function readPendingBotProjectLinks(
+  packSlug: string,
+  home = homedir()
+): Record<string, BotProjectLinkRecord> {
+  return { ...(readPendingBotLinksStore(home)[packSlug] ?? {}) }
+}
+
 function readLocalMetaStore(home = homedir()): Record<string, Partial<PackMeta>> {
   const p = localMetaStorePath(home)
   if (!existsSync(p)) return {}
@@ -105,9 +168,14 @@ export function readPackMeta(packDir: string, packSlug: string, home = homedir()
     typeof merged.upstreamUrl === 'string' && merged.upstreamUrl.trim()
       ? normalizePackGitUrl(merged.upstreamUrl)
       : undefined
-  const botProjectLinks =
+  const baseBotProjectLinks =
     merged.botProjectLinks && typeof merged.botProjectLinks === 'object' && !Array.isArray(merged.botProjectLinks)
       ? merged.botProjectLinks
+      : undefined
+  const pendingBotLinks = readPendingBotProjectLinks(packSlug, home)
+  const mergedBotProjectLinks =
+    baseBotProjectLinks || Object.keys(pendingBotLinks).length > 0
+      ? { ...(baseBotProjectLinks ?? {}), ...pendingBotLinks }
       : undefined
   return {
     ...(upstreamUrl ? { upstreamUrl } : {}),
@@ -120,7 +188,9 @@ export function readPackMeta(packDir: string, packSlug: string, home = homedir()
     ...(typeof merged.skippedUpstreamSha === 'string' && merged.skippedUpstreamSha.trim()
       ? { skippedUpstreamSha: merged.skippedUpstreamSha.trim() }
       : {}),
-    ...(botProjectLinks && Object.keys(botProjectLinks).length > 0 ? { botProjectLinks } : {})
+    ...(mergedBotProjectLinks && Object.keys(mergedBotProjectLinks).length > 0
+      ? { botProjectLinks: mergedBotProjectLinks }
+      : {})
   }
 }
 
@@ -172,6 +242,41 @@ export async function savePackMeta(args: {
     prBody: 'Updated `.orca-pack.json` settings from the Orca Agent Packs panel.'
   })
   return { meta: next, pushed: res.pushed, ...(res.error ? { error: res.error } : {}) }
+}
+
+export async function retryPendingBotProjectLinks(args: {
+  packDir: string
+  packSlug: string
+  packUrl: string
+  home?: string
+}): Promise<{ retried: boolean; pushed: boolean; folders: string[]; error?: string }> {
+  const home = args.home ?? homedir()
+  const pending = readPendingBotProjectLinks(args.packSlug, home)
+  const folders = Object.keys(pending)
+  if (folders.length === 0 || isStarterPackUrl(args.packUrl)) {
+    return { retried: false, pushed: true, folders: [] }
+  }
+  const current = readPackMeta(args.packDir, args.packSlug, home)
+  const nextLinks = { ...(current.botProjectLinks ?? {}), ...pending }
+  const label = folders.length === 1 ? folders[0] : `${folders.length} bots`
+  const saved = await savePackMeta({
+    packDir: args.packDir,
+    packSlug: args.packSlug,
+    packUrl: args.packUrl,
+    patch: { botProjectLinks: nextLinks },
+    commitMsg: `Sync pending bot project link (${label})`,
+    home
+  })
+  if (saved.pushed) {
+    clearPendingBotProjectLinks(args.packSlug, folders, home)
+    return { retried: true, pushed: true, folders }
+  }
+  return {
+    retried: true,
+    pushed: false,
+    folders,
+    ...(saved.error ? { error: saved.error } : {})
+  }
 }
 
 async function gitIn(

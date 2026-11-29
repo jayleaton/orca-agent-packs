@@ -68,9 +68,12 @@ import {
 import {
   applyUpstreamUpdates,
   checkUpstreamUpdates,
+  clearPendingBotProjectLinks,
   detectPackWriteAccess,
   makePackMine,
+  queuePendingBotProjectLink,
   readPackMeta,
+  retryPendingBotProjectLinks,
   savePackMeta,
   skipUpstreamUpdates
 } from './pack-upstream'
@@ -85,6 +88,7 @@ import {
   saveSkillToPack
 } from './pack-writer'
 import { buildPackLaunchCommand } from './shell-builder'
+import { renameWorktreeAgentChats } from './worker-naming'
 import { provisionWorkspaceForAgent, type ProvisionResult } from './workspace-provisioner'
 import {
   formatWorkspaceRecordLogLine,
@@ -865,7 +869,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           const notes: string[] = []
           if (synced.recoveryNote) notes.push(synced.recoveryNote)
 
-          // Automatically retry any pending offline overrides on every sync (git packs).
+          // Automatically retry any pending offline overrides and bot links on every sync (git packs).
           if (sourceKind === 'git') {
             const pendingBefore = listPendingOverrides(slug)
             if (pendingBefore.length > 0) {
@@ -881,6 +885,23 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
                 commitSubject = head.commitSubject ?? commitSubject
               } else {
                 orca.log(retried.message)
+              }
+            }
+            const retriedLinks = await retryPendingBotProjectLinks({
+              packDir: synced.dir,
+              packSlug: slug,
+              packUrl: url
+            })
+            if (retriedLinks.retried) {
+              if (retriedLinks.pushed) {
+                notes.push(`Synced pending bot link(s): ${retriedLinks.folders.join(', ')}.`)
+                const head = await readPackHeadInfo(synced.dir)
+                commitSha = head.commitSha ?? commitSha
+                commitSubject = head.commitSubject ?? commitSubject
+              } else {
+                orca.log(
+                  `Pending bot link retry still queued (${retriedLinks.folders.join(', ')}): ${retriedLinks.error ?? 'push unavailable'}`
+                )
               }
             }
           }
@@ -1390,6 +1411,70 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return next(event)
   })
 
+  const pendingChatRenames = new Map<
+    string,
+    {
+      worktreeId: string
+      worktreePath: string
+      worktreeName: string
+      agentSlug: string
+      agentName: string
+      createdAt: number
+    }
+  >()
+  const renamedChatSessions = new Set<string>()
+  let chatRenameInFlight: Promise<void> | null = null
+
+  async function reconcilePendingChatRenames(): Promise<void> {
+    if (pendingChatRenames.size === 0 || chatRenameInFlight) return
+    chatRenameInFlight = (async () => {
+      try {
+        const now = Date.now()
+        for (const [key, item] of [...pendingChatRenames.entries()]) {
+          if (now - item.createdAt > 60_000) {
+            pendingChatRenames.delete(key)
+            continue
+          }
+          const res = await renameWorktreeAgentChats({
+            worktreeId: item.worktreeId,
+            worktreePath: item.worktreePath,
+            worktreeName: item.worktreeName,
+            agentSlug: item.agentSlug,
+            agentName: item.agentName,
+            renamedSessions: renamedChatSessions,
+            log: (line) => orca.log(line)
+          }).catch(() => ({ renamed: [], foundAnySession: false }))
+          if (res.foundAnySession) {
+            pendingChatRenames.delete(key)
+          }
+        }
+      } finally {
+        chatRenameInFlight = null
+      }
+    })()
+    await chatRenameInFlight
+  }
+
+  function enqueueWorkerChatRename(args: {
+    worktreeId: string
+    worktreePath: string
+    worktreeName: string
+    agentSlug: string
+    agentName: string
+  }): void {
+    const key = args.worktreeId || args.worktreePath || args.worktreeName
+    if (!key) return
+    pendingChatRenames.set(key, { ...args, createdAt: Date.now() })
+    for (const delayMs of [1500, 4500, 10000]) {
+      const timer = setTimeout(() => {
+        if (pendingChatRenames.has(key)) {
+          void reconcilePendingChatRenames()
+        }
+      }, delayMs)
+      if (typeof timer.unref === 'function') timer.unref()
+    }
+  }
+
   orca.hooks.on('workspace.create.after', (event) => {
     pruneStaleState()
     const pathBase = event.path ? basename(event.path) : ''
@@ -1417,6 +1502,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
     workspacesById.set(event.workspaceId, record)
     provisionIfMatched(record)
+    const matchedAgent = matchAgentForWorkspace(record, listAgents())
+    if (matchedAgent) {
+      enqueueWorkerChatRename({
+        worktreeId: event.workspaceId,
+        worktreePath: event.path,
+        worktreeName: matchedName || pathBase || event.workspaceId,
+        agentSlug: matchedAgent.slug,
+        agentName: matchedAgent.name
+      })
+    }
   })
 
   orca.hooks.on('agent.launch.before', async (event, next) => {
@@ -1533,6 +1628,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       envVarsConfigured: ['AGENT_PACK_AGENT', 'AGENT_PACK_NAME', 'AGENT_PACK_REPO']
     })
     orca.log(formatWorkspaceRecordLogLine(launchEntry))
+    if (event.workspaceId || launchWsPath) {
+      enqueueWorkerChatRename({
+        worktreeId: event.workspaceId ?? '',
+        worktreePath: launchWsPath,
+        worktreeName: matchedWs?.name || (launchWsPath ? basename(launchWsPath) : event.workspaceId || ''),
+        agentSlug: matched.slug,
+        agentName: matched.name
+      })
+    }
     publishSnapshot()
 
     return next({
@@ -1604,6 +1708,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   })
 
   orca.events.on('agent.status.changed', () => {
+    if (pendingChatRenames.size > 0) {
+      void reconcilePendingChatRenames()
+    }
     scheduleFleetRefresh()
   })
 
@@ -2355,18 +2462,19 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const packDir = resolvePackDir(args.packSlug)
     const packUrl = pack?.url ?? status?.url ?? ''
     const current = readPackMeta(packDir, args.packSlug)
+    const linkEntry = {
+      projectName: args.projectName,
+      ...(args.repoPath ? { repoPath: args.repoPath } : {}),
+      ...(args.host ? { host: args.host } : {}),
+      botName: args.botName,
+      ...(args.templateSlug ? { templateSlug: args.templateSlug } : {})
+    }
     const nextLinks = {
       ...(current.botProjectLinks ?? {}),
-      [args.botFolder]: {
-        projectName: args.projectName,
-        ...(args.repoPath ? { repoPath: args.repoPath } : {}),
-        ...(args.host ? { host: args.host } : {}),
-        botName: args.botName,
-        ...(args.templateSlug ? { templateSlug: args.templateSlug } : {})
-      }
+      [args.botFolder]: linkEntry
     }
     try {
-      await savePackMeta({
+      const saved = await savePackMeta({
         packDir,
         packSlug: args.packSlug,
         packUrl,
@@ -2374,8 +2482,20 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         commitMsg: `Link bot ${args.botName} to project ${args.projectName}`
       })
       const head = await readPackHeadInfo(packDir)
-      return { recorded: true, ...(head.commitSha ? { commitSha: head.commitSha } : {}) }
-    } catch {
+      if (isStarterPackUrl(packUrl) || saved.pushed) {
+        clearPendingBotProjectLinks(args.packSlug, [args.botFolder])
+        return { recorded: true, ...(head.commitSha ? { commitSha: head.commitSha } : {}) }
+      }
+      queuePendingBotProjectLink(args.packSlug, args.botFolder, linkEntry)
+      orca.log(
+        `Bot project link for ${args.botFolder} queued locally (pack push failed: ${saved.error ?? 'unknown error'}). Will retry on next sync.`
+      )
+      return { recorded: false, ...(head.commitSha ? { commitSha: head.commitSha } : {}) }
+    } catch (err) {
+      queuePendingBotProjectLink(args.packSlug, args.botFolder, linkEntry)
+      orca.log(
+        `Bot project link for ${args.botFolder} queued locally (${err instanceof Error ? err.message : String(err)}).`
+      )
       return { recorded: false }
     }
   }

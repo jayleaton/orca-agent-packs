@@ -24,10 +24,14 @@ import {
   applyUpstreamUpdates,
   checkUpstreamUpdates,
   makePackMine,
+  queuePendingBotProjectLink,
   readPackMeta,
+  readPendingBotProjectLinks,
+  retryPendingBotProjectLinks,
   savePackMeta,
   skipUpstreamUpdates
 } from './pack-upstream'
+import { formatWorkerChatTitle, renameWorktreeAgentChats } from './worker-naming'
 import {
   findMatchingInstalledBot,
   listInstalledOrcaBots,
@@ -2030,5 +2034,382 @@ test('validates packs on add, supports local folders and scaffolding, and resolv
     process.env.HOME = prevEnv.HOME
     process.env.USERPROFILE = prevEnv.USERPROFILE
     rmSync(tmpHome, { recursive: true, force: true })
+  }
+})
+
+test('Fleet routes remote bot reads to bot.server.name and resolves null-host links to the bot home', async () => {
+  const tmpHome = mkdtempSync(join(tmpdir(), 'orca-packs-remote-fleet-'))
+  const nowMs = Date.now()
+  const calls: string[][] = []
+  try {
+    const fakeRunOrca = async (args: string[]): Promise<string> => {
+      calls.push(args)
+      if (args[0] === 'bot' && args[1] === 'list') {
+        return JSON.stringify({
+          ok: true,
+          result: {
+            bots: [
+              {
+                id: 'bot-orca',
+                name: 'Orca',
+                agent: 'claude',
+                server: { name: 'studio-01', on: 'studio-01' }
+              },
+              {
+                id: 'bot-wealthye',
+                name: 'WealthyE',
+                agent: 'claude',
+                server: { name: 'studio-01', on: 'studio-01' }
+              }
+            ]
+          }
+        })
+      }
+      if (args[0] === 'environment' && args[1] === 'list') {
+        return JSON.stringify({
+          ok: true,
+          result: {
+            environments: [{ id: 'env-studio', name: 'studio-01' }]
+          }
+        })
+      }
+      if (args[0] === 'status') {
+        return JSON.stringify({
+          ok: true,
+          result: {
+            app: { running: true, desktopWindowStatus: 'available' },
+            runtime: { reachable: true }
+          }
+        })
+      }
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+        if (!args.includes('--environment') || !args.includes('studio-01')) {
+          return JSON.stringify({ ok: false, error: { message: 'No bot named WealthyE' } })
+        }
+        if (args.includes('WealthyE')) {
+          return JSON.stringify({
+            ok: true,
+            result: {
+              items: [
+                {
+                  uid: 'item-7',
+                  number: 7,
+                  title: 'Competitor audit',
+                  status: 'in_progress',
+                  updatedAt: nowMs - 10_000,
+                  createdAt: nowMs - 60_000,
+                  links: [
+                    {
+                      kind: 'dispatch',
+                      ref: 'ctx_386cc9a78a75',
+                      title: 'Competitor audit',
+                      state: 'working',
+                      host: null,
+                      startedAt: nowMs - 40_000
+                    }
+                  ]
+                }
+              ]
+            }
+          })
+        }
+        return JSON.stringify({ ok: true, result: { items: [] } })
+      }
+      if (args[0] === 'orchestration' && args[1] === 'worker-list') {
+        if (args.includes('--environment') && args.includes('studio-01')) {
+          return JSON.stringify({
+            ok: true,
+            result: {
+              workers: [
+                {
+                  dispatchId: 'ctx_386cc9a78a75',
+                  state: 'running',
+                  liveness: 'live',
+                  terminalState: 'active',
+                  workspace: 'repo1::/Users/studio-01/orca/workspaces/wealth-platform/cody-competitor-audit',
+                  host: 'local'
+                }
+              ]
+            }
+          })
+        }
+        return JSON.stringify({ ok: true, result: { workers: [] } })
+      }
+      if (args[0] === 'orchestration' && args[1] === 'worker-show') {
+        if (!args.includes('--environment') || !args.includes('studio-01')) {
+          return JSON.stringify({ ok: false, error: { message: 'Dispatch not found' } })
+        }
+        return JSON.stringify({
+          ok: true,
+          result: {
+            dispatch: { id: 'ctx_386cc9a78a75', status: 'dispatched' },
+            worker: {
+              state: 'ready',
+              worktreeId: 'repo1::/Users/studio-01/orca/workspaces/wealth-platform/cody-competitor-audit',
+              startOptions: {
+                agent: 'antigravity',
+                launch: {
+                  effective: { agent: 'antigravity', model: 'gemini-4-neon', effort: 'high' }
+                }
+              }
+            },
+            projection: {
+              provider: { id: 'antigravity', model: 'gemini-4-neon' },
+              stage: { activity: 'working' }
+            }
+          }
+        })
+      }
+      if (args[0] === 'worktree' && args[1] === 'ps') {
+        if (args.includes('--environment') && args.includes('studio-01')) {
+          return JSON.stringify({
+            ok: true,
+            result: {
+              worktrees: [
+                {
+                  worktreeId: 'repo1::/Users/studio-01/orca/workspaces/wealth-platform/cody-competitor-audit',
+                  path: '/Users/studio-01/orca/workspaces/wealth-platform/cody-competitor-audit',
+                  sidebarStatus: 'working',
+                  agents: [{ agentType: 'antigravity', state: 'working' }]
+                }
+              ]
+            }
+          })
+        }
+        return JSON.stringify({ ok: true, result: { worktrees: [] } })
+      }
+      if (args[0] === 'plugin' && args[1] === 'logs') {
+        return JSON.stringify({
+          ok: true,
+          result: {
+            lines: [
+              { line: 'Synced pack my-pack (fb2b705): 1 agents, 2 bots, 1 skills' }
+            ]
+          }
+        })
+      }
+      return JSON.stringify({ ok: true, result: {} })
+    }
+
+    const fleet = await collectFleetSnapshot({
+      packs: [
+        {
+          slug: 'my-pack',
+          url: 'https://example.com/my-pack.git',
+          sourceKind: 'git',
+          isPrimary: true,
+          priority: 0,
+          role: 'mine',
+          canPush: true,
+          status: 'ready',
+          commitSha: 'fb2b705',
+          agentCount: 1,
+          botCount: 2,
+          skillCount: 1,
+          skills: [],
+          hasLocalChanges: false,
+          pendingSyncCount: 0,
+          updatePolicy: 'notify',
+          pinnedAgents: [],
+          pinnedBots: [],
+          upstreamUpdates: []
+        }
+      ],
+      agents: [
+        {
+          slug: 'cody',
+          name: 'Cody',
+          description: 'Frontend specialist',
+          harness: 'antigravity',
+          model: 'gemini-4-neon',
+          effort: 'high',
+          fallbacks: [],
+          skills: [],
+          mcp: {},
+          mcpServers: [],
+          packSlug: 'my-pack',
+          packUrl: 'https://example.com/my-pack.git',
+          instructions: '',
+          instructionsPreview: '',
+          hasLocalChanges: false,
+          pinned: false
+        }
+      ],
+      packBots: [],
+      installedBots: [],
+      workspaces: [],
+      summaryPopoverOpen: false,
+      localHostName: 'desktop-pc',
+      nowMs,
+      home: tmpHome,
+      runOrca: fakeRunOrca,
+      checkLocalListen: async () => ({ localhostOnly: false, summary: '*:6768' })
+    })
+
+    const wealthye = fleet.bots.find((b) => b.botName === 'WealthyE')
+    assert.ok(wealthye)
+    assert.equal(wealthye.host, 'studio-01')
+    assert.equal(wealthye.environment, 'studio-01')
+    assert.equal(wealthye.activeWorkers, 1)
+    assert.equal(wealthye.items.length, 1)
+    assert.equal(wealthye.items[0].environment, 'studio-01')
+    const cody = wealthye.items[0].workers[0]
+    assert.ok(cody)
+    assert.equal(cody.agentName, 'Cody')
+    assert.equal(cody.state, 'running')
+    assert.equal(cody.harness, 'antigravity')
+    assert.equal(cody.model, 'gemini-4-neon')
+    assert.equal(cody.host, 'studio-01')
+    assert.equal(cody.environment, 'studio-01')
+
+    // Linked worker on WealthyE must NOT be duplicated as an unlinked worker under Orca.
+    const orcaBot = fleet.bots.find((b) => b.botName === 'Orca')
+    assert.ok(orcaBot)
+    assert.equal(orcaBot.items.length, 0)
+    assert.equal(fleet.counts.running, 1)
+
+    const studioHost = fleet.hosts.find((h) => h.name === 'studio-01')
+    assert.equal(studioHost?.runningWorkers, 1)
+    const localHost = fleet.hosts.find((h) => h.isLocal)
+    assert.equal(localHost?.runningWorkers, 0)
+
+    assert.ok(calls.some((c) => c[0] === 'bot' && c[1] === 'item' && c[2] === 'list' && c.includes('--environment') && c.includes('studio-01')))
+    assert.ok(calls.some((c) => c[0] === 'orchestration' && c[1] === 'worker-list' && c.includes('--environment') && c.includes('studio-01')))
+    assert.ok(calls.some((c) => c[0] === 'orchestration' && c[1] === 'worker-show' && c.includes('--environment') && c.includes('studio-01')))
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true })
+  }
+})
+
+test('formatWorkerChatTitle and renameWorktreeAgentChats prefix Orca worker chats with <Agent> — <task>', async () => {
+  assert.equal(
+    formatWorkerChatTitle('Cody', 'Competitor audit: Rethink Investing', 'cody-competitor-audit', 'cody'),
+    'Cody — Competitor audit: Rethink Investing'
+  )
+  assert.equal(
+    formatWorkerChatTitle('Cody', 'Cody — Competitor audit: Rethink Investing', 'cody-competitor-audit', 'cody'),
+    null
+  )
+  assert.equal(
+    formatWorkerChatTitle('Doug', 'doug-fix-auth', 'doug-fix-auth', 'doug'),
+    'Doug — fix auth'
+  )
+
+  const renameCalls: string[][] = []
+  const fakeRunOrca = async (args: string[]): Promise<string> => {
+    if (args[0] === 'worktree' && args[1] === 'ps') {
+      return JSON.stringify({
+        ok: true,
+        result: {
+          worktrees: [
+            {
+              worktreeId: 'repo1::/tmp/cody-demo-task',
+              path: '/tmp/cody-demo-task',
+              displayName: 'cody-demo-task',
+              agents: [
+                {
+                  orcaSessionId: 'sess-123',
+                  conversationName: 'Verify sidebar title',
+                  displayName: 'Verify sidebar title'
+                }
+              ]
+            }
+          ]
+        }
+      })
+    }
+    if (args[0] === 'chat' && args[1] === 'rename') {
+      renameCalls.push(args)
+      return JSON.stringify({ ok: true })
+    }
+    return JSON.stringify({ ok: true })
+  }
+
+  const renamedSessions = new Set<string>()
+  const first = await renameWorktreeAgentChats({
+    worktreeId: 'repo1::/tmp/cody-demo-task',
+    worktreePath: '/tmp/cody-demo-task',
+    worktreeName: 'cody-demo-task',
+    agentSlug: 'cody',
+    agentName: 'Cody',
+    renamedSessions,
+    runOrca: fakeRunOrca
+  })
+  assert.equal(first.foundAnySession, true)
+  assert.deepEqual(first.renamed, [{ sessionId: 'sess-123', title: 'Cody — Verify sidebar title' }])
+  assert.equal(renameCalls.length, 1)
+  assert.deepEqual(renameCalls[0], [
+    'chat',
+    'rename',
+    '--session',
+    'sess-123',
+    '--name',
+    'Cody — Verify sidebar title',
+    '--json'
+  ])
+
+  // Second tick skips the already-renamed session.
+  const second = await renameWorktreeAgentChats({
+    worktreeId: 'repo1::/tmp/cody-demo-task',
+    worktreePath: '/tmp/cody-demo-task',
+    worktreeName: 'cody-demo-task',
+    agentSlug: 'cody',
+    agentName: 'Cody',
+    renamedSessions,
+    runOrca: fakeRunOrca
+  })
+  assert.equal(second.renamed.length, 0)
+  assert.equal(renameCalls.length, 1)
+})
+
+test('pending bot project links survive failed pushes and auto-retry on next sync', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'orca-packs-pending-link-'))
+  const tmpHome = join(root, 'home')
+  const remoteBare = join(root, 'remote.git')
+  const packClone = join(root, 'clone')
+  mkdirSync(tmpHome, { recursive: true })
+  try {
+    execFileSync('git', ['init', '--bare', remoteBare], { stdio: 'ignore' })
+    execFileSync('git', ['clone', remoteBare, packClone], { stdio: 'ignore' })
+    execFileSync('git', ['-C', packClone, 'config', 'user.name', 'Test'], { stdio: 'ignore' })
+    execFileSync('git', ['-C', packClone, 'config', 'user.email', 'test@example.com'], { stdio: 'ignore' })
+    writeFileSync(
+      join(packClone, '.orca-pack.json'),
+      JSON.stringify({ updatePolicy: 'notify', pinnedAgents: [], pinnedBots: [], botProjectLinks: {} }, null, 2) + '\n'
+    )
+    execFileSync('git', ['-C', packClone, 'add', '.orca-pack.json'], { stdio: 'ignore' })
+    execFileSync('git', ['-C', packClone, 'commit', '-m', 'init'], { stdio: 'ignore' })
+    execFileSync('git', ['-C', packClone, 'push', '-u', 'origin', 'HEAD'], { stdio: 'ignore' })
+
+    queuePendingBotProjectLink(
+      'test-pack',
+      'captain-wealthye',
+      {
+        projectName: 'WealthyE',
+        repoPath: '/tmp/wealth-platform',
+        host: 'Studio-01',
+        botName: 'WealthyE',
+        templateSlug: 'captain'
+      },
+      tmpHome
+    )
+    assert.ok(readPackMeta(packClone, 'test-pack', tmpHome).botProjectLinks?.['captain-wealthye'])
+    assert.ok(readPendingBotProjectLinks('test-pack', tmpHome)['captain-wealthye'])
+
+    const retry = await retryPendingBotProjectLinks({
+      packDir: packClone,
+      packSlug: 'test-pack',
+      packUrl: remoteBare,
+      home: tmpHome
+    })
+    assert.equal(retry.retried, true)
+    assert.equal(retry.pushed, true)
+    assert.deepEqual(retry.folders, ['captain-wealthye'])
+    assert.equal(Object.keys(readPendingBotProjectLinks('test-pack', tmpHome)).length, 0)
+
+    const diskMeta = JSON.parse(readFileSync(join(packClone, '.orca-pack.json'), 'utf8'))
+    assert.equal(diskMeta.botProjectLinks['captain-wealthye'].projectName, 'WealthyE')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
   }
 })
