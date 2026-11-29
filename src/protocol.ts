@@ -44,6 +44,7 @@ export interface PackAgentSummary {
   mcpServers: string[]
   packSlug: string
   packUrl: string
+  overriddenPacks?: string[]
   instructions: string
   instructionsPreview: string
   hasLocalChanges: boolean
@@ -62,6 +63,7 @@ export interface PackBotSummary {
   automations: BotAutomationSpec[]
   packSlug: string
   packUrl: string
+  overriddenPacks?: string[]
   soul: string
   soulPreview: string
   hasLocalChanges: boolean
@@ -111,11 +113,16 @@ export interface PendingCaptainSetup {
 export interface PackSummary {
   slug: string
   url: string
+  sourceKind: 'starter' | 'local' | 'git'
+  isPrimary: boolean
+  priority: number
+  localPath?: string
   role: 'mine' | 'upstream'
   canPush: boolean
   status: 'ready' | 'syncing' | 'error'
   error?: string
   recoveryNote?: string
+  validationWarnings?: string[]
   commitSha?: string
   commitSubject?: string
   lastSyncedAt?: number
@@ -134,6 +141,21 @@ export interface PackSummary {
   upstreamUpdates: UpstreamFileUpdate[]
   upstreamSkipped?: boolean
   upstreamError?: string
+}
+
+export interface PackBotOnboardingState {
+  installed: boolean
+  installedBot?: InstalledOrcaBotSummary
+  dismissed: boolean
+  pending: boolean
+  templateAvailable: boolean
+  hasOtherBots: boolean
+}
+
+export interface AgentCollisionInfo {
+  slug: string
+  winnerPack: string
+  shadowedPacks: string[]
 }
 
 export interface WorkspaceRecordEntry {
@@ -163,14 +185,18 @@ export interface WorkspaceRecordEntry {
 export interface PacksSnapshot {
   packUrlsText: string
   packs: PackSummary[]
+  usingStarterFallback: boolean
+  agentCollisions: AgentCollisionInfo[]
   agents: PackAgentSummary[]
   bots: PackBotSummary[]
   installedBots: InstalledOrcaBotSummary[]
+  packBotOnboarding: PackBotOnboardingState
   projects: OrcaProjectSummary[]
   pendingCaptain: PendingCaptainSetup | null
   workspaceRecords: WorkspaceRecordEntry[]
   syncing: boolean
   selectedAgentSlug: string | null
+  defaultTab?: 'fleet' | 'agents' | 'bots' | 'packs'
   activeWorkspace: {
     id: string
     name: string
@@ -426,6 +452,41 @@ declare module 'orca' {
     }
     'packs.removePackUrl': {
       input: { url: string }
+      output: PacksSnapshot
+    }
+    'packs.setPrimaryPack': {
+      input: { url: string }
+      output: PacksSnapshot
+    }
+    'packs.createPack': {
+      input: {
+        name: string
+        targetDir?: string
+        initGit?: boolean
+        setPrimary?: boolean
+      }
+      output: {
+        snapshot: PacksSnapshot
+        dir: string
+        slug: string
+        gitInitialized: boolean
+        message: string
+      }
+    }
+    'packs.restoreStarterPack': {
+      input?: Record<string, never>
+      output: PacksSnapshot
+    }
+    'packs.startPackBotSetup': {
+      input?: { harness?: string }
+      output: {
+        snapshot: PacksSnapshot
+        alreadyInstalled?: boolean
+        message: string
+      }
+    }
+    'packs.dismissPackBotOnboarding': {
+      input: { dismissed: boolean }
       output: PacksSnapshot
     }
     'packs.select': {

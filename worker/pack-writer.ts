@@ -14,7 +14,8 @@ import {
   type PackAgent,
   type PackBot
 } from './pack-parser'
-import { localPacksBaseDir } from './pack-sync'
+import { detectPackSourceKind, localPacksBaseDir } from './pack-sync'
+import { isStarterPackUrl } from './starter-pack'
 
 const execFileAsync = promisify(execFile)
 
@@ -495,12 +496,40 @@ export async function commitAndPushPackChanges(args: {
   prBody: string
 }): Promise<CommitAndPushResult> {
   const { packDir, packUrl, writes, deletes = [], commitMsg, prBranchPrefix, prBody } = args
-  if (!existsSync(join(packDir, '.git'))) {
-    return { pushed: false, error: 'pack directory is not a git clone' }
+  if (isStarterPackUrl(packUrl)) {
+    return { pushed: false, error: 'bundled starter pack is read-only' }
+  }
+  const isLocalFolder = detectPackSourceKind(packUrl) === 'local'
+  const hasGit = existsSync(join(packDir, '.git'))
+
+  if (!hasGit) {
+    if (!isLocalFolder) {
+      return { pushed: false, error: 'pack directory is not a git clone' }
+    }
+    for (const w of writes) {
+      const abs = join(packDir, w.relPath)
+      mkdirSync(dirname(abs), { recursive: true })
+      writeFileSync(abs, w.content, 'utf8')
+    }
+    for (const d of deletes) {
+      const abs = join(packDir, d)
+      if (existsSync(abs)) rmSync(abs, { force: true })
+    }
+    return { pushed: true }
+  }
+
+  let hasOriginRemote = false
+  try {
+    const { stdout } = await gitIn(packDir, ['remote', 'get-url', 'origin'])
+    hasOriginRemote = stdout.trim().length > 0
+  } catch {
+    hasOriginRemote = false
   }
 
   const defaultBranch = await getCurrentBranch(packDir)
-  await gitIn(packDir, ['pull', '--ff-only', '-q']).catch(() => undefined)
+  if (hasOriginRemote) {
+    await gitIn(packDir, ['pull', '--ff-only', '-q']).catch(() => undefined)
+  }
 
   for (const w of writes) {
     const abs = join(packDir, w.relPath)
@@ -540,6 +569,10 @@ export async function commitAndPushPackChanges(args: {
   const authorArgs = await ensureGitAuthorArgs(packDir)
   await gitIn(packDir, [...authorArgs, 'commit', '-m', commitMsg])
   const commitSha = (await gitIn(packDir, ['rev-parse', 'HEAD'])).stdout.trim()
+
+  if (!hasOriginRemote && isLocalFolder) {
+    return { pushed: true, commitSha }
+  }
 
   try {
     await gitIn(packDir, ['push', 'origin', defaultBranch], 25_000)

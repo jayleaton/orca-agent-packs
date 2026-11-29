@@ -1,11 +1,106 @@
 import { defineCheck } from 'orca/testing'
 
-const EMPTY_STATE = {
+const ONBOARDING_STATE = {
   packUrlsText: '',
-  packs: [],
-  agents: [],
-  bots: [],
+  usingStarterFallback: true,
+  agentCollisions: [],
+  packs: [
+    {
+      slug: 'starter-pack',
+      url: 'builtin:starter-pack',
+      sourceKind: 'starter' as const,
+      isPrimary: true,
+      priority: 0,
+      localPath: '/plugins/agent-packs/starter-pack',
+      role: 'upstream' as const,
+      canPush: false,
+      status: 'ready' as const,
+      lastSyncedAt: 1795929139828,
+      agentCount: 3,
+      botCount: 2,
+      skillCount: 3,
+      skills: ['clean-commits', 'code-review', 'verify-work'],
+      hasLocalChanges: false,
+      pendingSyncCount: 0,
+      updatePolicy: 'notify' as const,
+      pinnedAgents: [],
+      pinnedBots: [],
+      upstreamUpdates: []
+    }
+  ],
+  agents: [
+    {
+      slug: 'coder',
+      name: 'Coder',
+      description: 'General-purpose implementation agent.',
+      harness: 'claude',
+      fallbacks: [],
+      skills: ['verify-work', 'clean-commits'],
+      mcp: {},
+      mcpServers: [],
+      packSlug: 'starter-pack',
+      packUrl: 'builtin:starter-pack',
+      instructions: 'Follow repository conventions and verify changes directly.',
+      instructionsPreview: 'Follow repository conventions and verify changes directly.',
+      hasLocalChanges: false,
+      pinned: false
+    },
+    {
+      slug: 'reviewer',
+      name: 'Reviewer',
+      description: 'Read-only code reviewer.',
+      harness: 'claude',
+      fallbacks: [{ harness: 'codex' }],
+      skills: ['code-review', 'verify-work'],
+      mcp: {},
+      mcpServers: [],
+      packSlug: 'starter-pack',
+      packUrl: 'builtin:starter-pack',
+      instructions: 'Prioritize bugs, edge cases, and regressions.',
+      instructionsPreview: 'Prioritize bugs, edge cases, and regressions.',
+      hasLocalChanges: false,
+      pinned: false
+    }
+  ],
+  bots: [
+    {
+      slug: 'pack-bot',
+      name: 'Pack Bot',
+      description: 'Sets up and verifies per-project Captain bots.',
+      harness: 'claude',
+      skills: ['verify-work'],
+      automations: [],
+      packSlug: 'starter-pack',
+      packUrl: 'builtin:starter-pack',
+      soul: 'You are Pack Bot.',
+      soulPreview: 'You are Pack Bot.',
+      hasLocalChanges: false,
+      pinned: false
+    },
+    {
+      slug: 'captain',
+      name: 'Captain',
+      description: 'Per-project Orca coordinator.',
+      harness: 'claude',
+      maxParallelWorkers: 10,
+      skills: ['verify-work', 'clean-commits'],
+      automations: [],
+      packSlug: 'starter-pack',
+      packUrl: 'builtin:starter-pack',
+      soul: 'Project Captain for {{project}}.',
+      soulPreview: 'Project Captain for {{project}}.',
+      hasLocalChanges: false,
+      pinned: false
+    }
+  ],
   installedBots: [],
+  packBotOnboarding: {
+    installed: false,
+    dismissed: false,
+    pending: false,
+    templateAvailable: true,
+    hasOtherBots: false
+  },
   projects: [],
   pendingCaptain: null,
   workspaceRecords: [],
@@ -25,21 +120,55 @@ const EMPTY_FLEET = {
 }
 
 const LOADED_STATE = {
-  packUrlsText: 'https://github.com/jayleaton/agent-pack.git',
+  packUrlsText: '/Users/dev/agent-packs/my-team-pack\nbuiltin:starter-pack',
+  usingStarterFallback: false,
+  agentCollisions: [
+    {
+      slug: 'coder',
+      winnerPack: 'my-team-pack',
+      shadowedPacks: ['starter-pack']
+    }
+  ],
   packs: [
     {
-      slug: 'jayleaton-agent-pack',
-      url: 'https://github.com/jayleaton/agent-pack.git',
+      slug: 'my-team-pack',
+      url: '/Users/dev/agent-packs/my-team-pack',
+      sourceKind: 'local' as const,
+      isPrimary: true,
+      priority: 0,
+      localPath: '/Users/dev/agent-packs/my-team-pack',
       role: 'mine' as const,
       canPush: true,
       status: 'ready' as const,
       commitSha: 'a1b2c3d',
-      commitSubject: 'Update agent cody',
+      commitSubject: 'Customize coder agent',
       lastSyncedAt: 1795929139828,
       agentCount: 2,
-      botCount: 1,
+      botCount: 2,
       skillCount: 3,
-      skills: ['diagnose', 'github-git', 'principle-prove-it-works'],
+      skills: ['clean-commits', 'code-review', 'verify-work'],
+      hasLocalChanges: false,
+      pendingSyncCount: 0,
+      updatePolicy: 'notify' as const,
+      pinnedAgents: [],
+      pinnedBots: [],
+      upstreamUpdates: []
+    },
+    {
+      slug: 'starter-pack',
+      url: 'builtin:starter-pack',
+      sourceKind: 'starter' as const,
+      isPrimary: false,
+      priority: 1,
+      localPath: '/plugins/agent-packs/starter-pack',
+      role: 'upstream' as const,
+      canPush: false,
+      status: 'ready' as const,
+      lastSyncedAt: 1795929139828,
+      agentCount: 3,
+      botCount: 2,
+      skillCount: 3,
+      skills: ['clean-commits', 'code-review', 'verify-work'],
       hasLocalChanges: false,
       pendingSyncCount: 0,
       updatePolicy: 'notify' as const,
@@ -50,81 +179,117 @@ const LOADED_STATE = {
   ],
   agents: [
     {
-      slug: 'cody',
-      name: 'Cody',
-      description: 'Code, research and computer use',
-      harness: 'antigravity',
-      model: 'gemini-4-neon',
-      effort: 'high',
+      slug: 'coder',
+      name: 'Coder',
+      description: 'Team implementation agent',
+      harness: 'claude',
       fallbacks: [],
-      skills: ['principle-prove-it-works', 'diagnose', 'github-git'],
+      skills: ['verify-work', 'clean-commits'],
       mcp: {},
       mcpServers: [],
-      packSlug: 'jayleaton-agent-pack',
-      packUrl: 'https://github.com/jayleaton/agent-pack.git',
-      instructions: 'Senior software architect & engineer.',
-      instructionsPreview: 'Senior software architect & engineer.',
+      packSlug: 'my-team-pack',
+      packUrl: '/Users/dev/agent-packs/my-team-pack',
+      overriddenPacks: ['starter-pack'],
+      instructions: 'Focused software engineer.',
+      instructionsPreview: 'Focused software engineer.',
       hasLocalChanges: false,
       pinned: false
     },
     {
-      slug: 'doug',
-      name: 'Doug',
-      description: 'General Coder Agent',
+      slug: 'reviewer',
+      name: 'Reviewer',
+      description: 'Read-only code reviewer',
       harness: 'claude',
-      model: 'claude-opus-5-5',
-      effort: 'medium',
-      fallbacks: [],
-      skills: ['principle-prove-it-works', 'diagnose'],
+      fallbacks: [{ harness: 'codex' }],
+      skills: ['code-review', 'verify-work'],
       mcp: {},
       mcpServers: [],
-      packSlug: 'jayleaton-agent-pack',
-      packUrl: 'https://github.com/jayleaton/agent-pack.git',
-      instructions: 'Senior software architect & engineer.',
-      instructionsPreview: 'Senior software architect & engineer.',
+      packSlug: 'my-team-pack',
+      packUrl: '/Users/dev/agent-packs/my-team-pack',
+      instructions: 'Focus on correctness and edge cases.',
+      instructionsPreview: 'Focus on correctness and edge cases.',
       hasLocalChanges: false,
       pinned: false
     }
   ],
   bots: [
     {
+      slug: 'pack-bot',
+      name: 'Pack Bot',
+      description: 'Sets up and verifies per-project Captain bots.',
+      harness: 'claude',
+      skills: ['verify-work'],
+      automations: [],
+      packSlug: 'my-team-pack',
+      packUrl: '/Users/dev/agent-packs/my-team-pack',
+      soul: 'You are Pack Bot.',
+      soulPreview: 'You are Pack Bot.',
+      hasLocalChanges: false,
+      pinned: false
+    },
+    {
       slug: 'captain',
       name: 'Captain',
       description: 'Per-project Orca coordinator.',
       harness: 'claude',
-      model: 'claude-opus-5-5',
-      effort: 'medium',
-      maxParallelWorkers: 15,
-      skills: ['principle-prove-it-works', 'diagnose', 'github-git'],
+      maxParallelWorkers: 10,
+      skills: ['verify-work', 'clean-commits'],
       automations: [],
-      packSlug: 'jayleaton-agent-pack',
-      packUrl: 'https://github.com/jayleaton/agent-pack.git',
-      soul: 'You are Captain for {{project}}.',
-      soulPreview: 'You are Captain for {{project}}.',
+      packSlug: 'my-team-pack',
+      packUrl: '/Users/dev/agent-packs/my-team-pack',
+      soul: 'Project Captain for {{project}}.',
+      soulPreview: 'Project Captain for {{project}}.',
       hasLocalChanges: false,
       pinned: false
     }
   ],
   installedBots: [
     {
-      id: 'bot-1',
-      name: 'Orca',
-      folder: 'captain-orca-agent-packs',
-      folderPath: '/Users/me/.orca/bots/captain-orca-agent-packs',
+      id: 'bot-pack',
+      name: 'Pack Bot',
+      folder: 'pack-bot',
+      folderPath: '/Users/dev/.orca/bots/pack-bot',
       agent: 'claude',
-      soulPreview: 'You are Captain for orca-agent-packs.',
+      soulPreview: 'You are Pack Bot.',
+      syncedBotSlug: 'pack-bot',
+      syncedPackSlug: 'my-team-pack'
+    },
+    {
+      id: 'bot-1',
+      name: 'Captain (demo-app)',
+      folder: 'captain-demo-app',
+      folderPath: '/Users/dev/.orca/bots/captain-demo-app',
+      agent: 'claude',
+      soulPreview: 'Project Captain for demo-app.',
       syncedBotSlug: 'captain',
-      syncedProject: 'orca-agent-packs',
-      linkedProject: 'orca-agent-packs',
-      linkedHost: 'Studio-01'
+      syncedProject: 'demo-app',
+      linkedProject: 'demo-app',
+      linkedHost: 'workstation'
     }
   ],
+  packBotOnboarding: {
+    installed: true,
+    installedBot: {
+      id: 'bot-pack',
+      name: 'Pack Bot',
+      folder: 'pack-bot',
+      folderPath: '/Users/dev/.orca/bots/pack-bot',
+      agent: 'claude',
+      soulPreview: 'You are Pack Bot.',
+      syncedBotSlug: 'pack-bot',
+      syncedPackSlug: 'my-team-pack'
+    },
+    dismissed: false,
+    pending: false,
+    templateAvailable: true,
+    hasOtherBots: true
+  },
   projects: [
     {
       id: 'proj-1',
-      name: 'orca-agent-packs',
-      path: '/Users/studio-01/Documents/projects/orca-agent-packs',
-      host: 'Studio-01',
+      name: 'demo-app',
+      path: '/Users/dev/projects/demo-app',
+      host: 'workstation',
       hostId: 'local',
       kind: 'git' as const
     }
@@ -132,7 +297,7 @@ const LOADED_STATE = {
   pendingCaptain: null,
   workspaceRecords: [],
   syncing: false,
-  selectedAgentSlug: 'cody',
+  selectedAgentSlug: 'coder',
   activeWorkspace: null
 }
 
@@ -142,61 +307,57 @@ const LOADED_FLEET = {
   bots: [
     {
       botId: 'bot-1',
-      botName: 'Orca',
-      projectName: 'orca-agent-packs',
-      host: 'Studio-01',
+      botName: 'Captain (demo-app)',
+      projectName: 'demo-app',
+      host: 'workstation',
       environment: 'local',
       activeWorkers: 2,
-      maxParallelWorkers: 15,
+      maxParallelWorkers: 10,
       items: [
         {
           uid: 'item-2',
           number: 2,
-          title: 'Fleet view proof & gate',
+          title: 'Add authentication tests',
           status: 'needs_you' as const,
           environment: 'local',
-          botName: 'Orca',
+          botName: 'Captain (demo-app)',
           gate: {
             source: 'bot-item' as const,
             itemNumber: 2,
-            botName: 'Orca',
+            botName: 'Captain (demo-app)',
             environment: 'local',
-            prompt: 'Keep all 6 worker threads open after verification?',
+            prompt: 'Merge PR #12 once CI passes?',
             options: [
-              { label: 'Keep open', recommended: true },
-              { label: 'Clean up now' }
+              { label: 'Merge now', recommended: true },
+              { label: 'Wait for review' }
             ]
           },
           workers: [
             {
               id: 'ctx_1',
               dispatchId: 'ctx_1',
-              agentSlug: 'cody',
-              agentName: 'Cody',
-              harness: 'antigravity',
-              worktreeName: 'cody-fleet-1',
-              workspaceId: 'repo::/ws/cody-fleet-1',
-              host: 'Studio-01',
+              agentSlug: 'coder',
+              agentName: 'Coder',
+              harness: 'claude',
+              worktreeName: 'coder-auth-tests',
+              workspaceId: 'repo::/ws/coder-auth-tests',
+              host: 'workstation',
               environment: 'local',
               state: 'running' as const,
-              startedAt: 1795930100000,
-              model: 'gemini-4-neon',
-              effort: 'high'
+              startedAt: 1795930100000
             },
             {
               id: 'ctx_2',
               dispatchId: 'ctx_2',
-              agentSlug: 'doug',
-              agentName: 'Doug',
-              harness: 'claude',
-              worktreeName: 'doug-fleet-pc',
-              workspaceId: 'repo::C:/ws/doug-fleet-pc',
-              host: 'desktop-pc',
-              environment: 'desktop-pc',
+              agentSlug: 'reviewer',
+              agentName: 'Reviewer',
+              harness: 'codex',
+              worktreeName: 'reviewer-auth-pr',
+              workspaceId: 'repo::/ws/reviewer-auth-pr',
+              host: 'build-box',
+              environment: 'build-box',
               state: 'running' as const,
-              startedAt: 1795930110000,
-              model: 'claude-opus-5-5',
-              effort: 'medium'
+              startedAt: 1795930110000
             }
           ],
           updatedAt: 1795930190000
@@ -207,34 +368,34 @@ const LOADED_FLEET = {
   hosts: [
     {
       id: 'local',
-      name: 'Studio-01',
+      name: 'workstation',
       isLocal: true,
       reachable: true,
       orcaWindowOpen: true,
       runningWorkers: 1,
-      maxSlots: 15,
+      maxSlots: 10,
       localhostOnlyWarning: false,
       listenSummary: '*:6768 (LAN)',
-      packCommitSha: '8e35e9e'
+      packCommitSha: 'a1b2c3d'
     },
     {
-      id: 'desktop-pc',
-      name: 'desktop-pc',
+      id: 'build-box',
+      name: 'build-box',
       isLocal: false,
       reachable: true,
       orcaWindowOpen: true,
       runningWorkers: 1,
-      maxSlots: 15,
-      packCommitSha: '8e35e9e'
+      maxSlots: 10,
+      packCommitSha: 'a1b2c3d'
     }
   ],
   quotaWarnings: [],
   packDrifts: [
     {
-      packSlug: 'jayleaton-agent-pack',
-      localSha: '8e35e9e',
-      remoteSha: '8e35e9e',
-      remoteHost: 'desktop-pc',
+      packSlug: 'my-team-pack',
+      localSha: 'a1b2c3d',
+      remoteSha: 'a1b2c3d',
+      remoteHost: 'build-box',
       drifted: false
     }
   ],
@@ -244,8 +405,8 @@ const LOADED_FLEET = {
 export default defineCheck({
   empty: {
     requests: {
-      'packs.state': EMPTY_STATE,
-      'packs.panelOpened': EMPTY_STATE,
+      'packs.state': ONBOARDING_STATE,
+      'packs.panelOpened': ONBOARDING_STATE,
       'fleet.state': EMPTY_FLEET
     }
   },
@@ -254,6 +415,13 @@ export default defineCheck({
       'packs.state': LOADED_STATE,
       'packs.panelOpened': LOADED_STATE,
       'fleet.state': LOADED_FLEET
+    }
+  },
+  twoPacks: {
+    requests: {
+      'packs.state': { ...LOADED_STATE, defaultTab: 'packs' as const },
+      'packs.panelOpened': { ...LOADED_STATE, defaultTab: 'packs' as const },
+      'fleet.state': { ...LOADED_FLEET, summaryPopoverOpen: false }
     }
   }
 })

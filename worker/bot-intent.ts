@@ -22,14 +22,44 @@ export interface PendingBotIntent {
   automations?: BotAutomationSpec[]
   soul?: string
   notifyBot?: string
+  acceptAnyNewBot?: boolean
+  greetOnSync?: boolean
   existingBotIds?: string[]
   createdAt: number
+}
+
+export interface PackStatusIndexEntry {
+  slug: string
+  url: string
+  dir: string
+  sourceKind: 'starter' | 'local' | 'git'
+  isPrimary: boolean
+  commitSha?: string
+}
+
+export function packStatusIndexFile(home = homedir()): string {
+  return join(home, '.orca-packs', '.pack-status.json')
+}
+
+export function writePackStatusIndex(
+  packs: readonly PackStatusIndexEntry[],
+  home = homedir()
+): void {
+  const file = packStatusIndexFile(home)
+  mkdirSync(join(home, '.orca-packs'), { recursive: true })
+  const primaryPack = packs.find((p) => p.isPrimary) ?? packs[0] ?? null
+  writeFileSync(
+    file,
+    `${JSON.stringify({ updatedAt: Date.now(), primaryPack, packs }, null, 2)}\n`,
+    'utf8'
+  )
 }
 
 export interface BotIntentResult {
   intentId: string
   botName: string
   botFolder: string
+  botFolderPath?: string
   botId: string
   templateSlug: string
   projectName?: string
@@ -125,6 +155,8 @@ export function registerPendingBotIntent(
     ...(input.automations ? { automations: input.automations } : {}),
     ...(input.soul ? { soul: input.soul } : {}),
     ...(input.notifyBot?.trim() ? { notifyBot: input.notifyBot.trim() } : {}),
+    ...(input.acceptAnyNewBot ? { acceptAnyNewBot: true } : {}),
+    ...(input.greetOnSync ? { greetOnSync: true } : {}),
     existingBotIds: input.existingBotIds ?? existingBots.map((b) => b.id),
     createdAt: input.createdAt ?? Date.now()
   }
@@ -201,10 +233,15 @@ export function matchInstalledBotForIntent(
         (b.folder.toLowerCase() === projSlug || b.folder.toLowerCase() === `captain-${projSlug}`)
     )
     if (unlinkedExactProj) return unlinkedExactProj
-  } else if (newBots.length === 1) {
-    const tplSlug = slugify(intent.templateSlug)
-    if (newBots[0].folder.toLowerCase().includes(tplSlug)) {
+  } else if (newBots.length >= 1) {
+    if (intent.acceptAnyNewBot) {
       return newBots[0]
+    }
+    if (newBots.length === 1) {
+      const tplSlug = slugify(intent.templateSlug)
+      if (newBots[0].folder.toLowerCase().includes(tplSlug)) {
+        return newBots[0]
+      }
     }
   }
   return undefined
@@ -222,7 +259,19 @@ const home = process.env.ORCA_PACKS_HOME || os.homedir()
 const packsRoot = path.join(home, '.orca-packs')
 const intentsFile = path.join(packsRoot, 'pending-bot-intents.json')
 const resultsFile = path.join(packsRoot, 'bot-intent-results.json')
-const botsRoot = path.join(home, '.orca', 'bots')
+const botsRoots = [
+  path.join(home, '.orca', 'bots'),
+  ...(process.env.ORCA_USER_DATA ? [path.join(process.env.ORCA_USER_DATA, 'bots')] : []),
+  ...(process.env.ORCA_USER_DATA_PATH ? [path.join(process.env.ORCA_USER_DATA_PATH, 'bots')] : []),
+  ...(process.platform === 'darwin'
+    ? [
+        path.join(home, 'Library', 'Application Support', 'orca', 'bots'),
+        path.join(home, 'Library', 'Application Support', 'Orca', 'bots')
+      ]
+    : process.platform === 'win32'
+      ? [path.join(process.env.APPDATA || path.join(home, 'AppData', 'Roaming'), 'orca', 'bots')]
+      : [path.join(home, '.config', 'orca', 'bots')])
+]
 
 function slugify(value) {
   return String(value || '')
@@ -247,41 +296,61 @@ function writeJson(file, value) {
 }
 
 function listInstalledBots() {
-  if (!fs.existsSync(botsRoot)) return []
   const out = []
-  for (const entry of fs.readdirSync(botsRoot, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue
-    const folderPath = path.join(botsRoot, entry.name)
-    const botJsonPath = path.join(folderPath, 'bot.json')
-    if (!fs.existsSync(botJsonPath)) continue
-    try {
-      const parsed = JSON.parse(fs.readFileSync(botJsonPath, 'utf8'))
-      if (!parsed.id || !parsed.name) continue
-      const soulPath = path.join(folderPath, 'SOUL.md')
-      const soul = fs.existsSync(soulPath) ? fs.readFileSync(soulPath, 'utf8') : ''
-      const tagMatch = /<!--\\s*orca-agent-packs:([^>]+?)-->/i.exec(soul)
-      const tagBody = tagMatch ? tagMatch[1] : ''
-      const botTag = /\\bbot=([^\\s]+)/i.exec(tagBody)?.[1]
-      const packTag = /\\bpack=([^\\s]+)/i.exec(tagBody)?.[1]
-      const projectTag = /\\bproject=(.+)$/i.exec(tagBody)?.[1]?.trim()
-      out.push({
-        id: parsed.id,
-        name: parsed.name,
-        agent: parsed.agent || 'claude',
-        folder: entry.name,
-        folderPath,
-        ...(botTag ? { syncedBotSlug: slugify(botTag) } : {}),
-        ...(packTag ? { syncedPackSlug: packTag } : {}),
-        ...(projectTag ? { syncedProject: projectTag } : {})
-      })
-    } catch {}
+  const seen = new Set()
+  for (const botsRoot of botsRoots) {
+    if (!fs.existsSync(botsRoot)) continue
+    for (const entry of fs.readdirSync(botsRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue
+      const folderPath = path.join(botsRoot, entry.name)
+      const botJsonPath = path.join(folderPath, 'bot.json')
+      if (!fs.existsSync(botJsonPath)) continue
+      try {
+        const parsed = JSON.parse(fs.readFileSync(botJsonPath, 'utf8'))
+        if (!parsed.id || !parsed.name || seen.has(parsed.id)) continue
+        seen.add(parsed.id)
+        const soulPath = path.join(folderPath, 'SOUL.md')
+        const soul = fs.existsSync(soulPath) ? fs.readFileSync(soulPath, 'utf8') : ''
+        const tagMatch = /<!--\\s*orca-agent-packs:([^>]+?)-->/i.exec(soul)
+        const tagBody = tagMatch ? tagMatch[1] : ''
+        const botTag = /\\bbot=([^\\s]+)/i.exec(tagBody)?.[1]
+        const packTag = /\\bpack=([^\\s]+)/i.exec(tagBody)?.[1]
+        const projectTag = /\\bproject=(.+)$/i.exec(tagBody)?.[1]?.trim()
+        out.push({
+          id: parsed.id,
+          name: parsed.name,
+          agent: parsed.agent || 'claude',
+          folder: entry.name,
+          folderPath,
+          ...(botTag ? { syncedBotSlug: slugify(botTag) } : {}),
+          ...(packTag ? { syncedPackSlug: packTag } : {}),
+          ...(projectTag ? { syncedProject: projectTag } : {})
+        })
+      } catch {}
+    }
   }
   return out
+}
+
+function readPackStatusIndex() {
+  return readJson(path.join(packsRoot, '.pack-status.json'), { primaryPack: null, packs: [] })
 }
 
 function readAllProjectLinks() {
   const links = {}
   if (!fs.existsSync(packsRoot)) return links
+  // 1. Local meta store (covers bundled starter pack and any offline/local links)
+  const localMeta = readJson(path.join(packsRoot, '.pack-meta.json'), {})
+  if (localMeta && typeof localMeta === 'object') {
+    for (const [packSlug, meta] of Object.entries(localMeta)) {
+      if (meta && meta.botProjectLinks && typeof meta.botProjectLinks === 'object') {
+        for (const [folder, link] of Object.entries(meta.botProjectLinks)) {
+          links[folder] = { ...link, packSlug }
+        }
+      }
+    }
+  }
+  // 2. Cloned pack dirs under ~/.orca-packs/<slug>
   for (const entry of fs.readdirSync(packsRoot, { withFileTypes: true })) {
     if (!entry.isDirectory() || entry.name.startsWith('.') || entry.name === 'bin') continue
     const metaPath = path.join(packsRoot, entry.name, '.orca-pack.json')
@@ -289,6 +358,17 @@ function readAllProjectLinks() {
     if (meta && meta.botProjectLinks && typeof meta.botProjectLinks === 'object') {
       for (const [folder, link] of Object.entries(meta.botProjectLinks)) {
         links[folder] = { ...link, packSlug: entry.name }
+      }
+    }
+  }
+  // 3. Configured local/starter pack dirs recorded in .pack-status.json
+  const statusIdx = readPackStatusIndex()
+  for (const pack of statusIdx.packs || []) {
+    if (!pack || !pack.dir) continue
+    const meta = readJson(path.join(pack.dir, '.orca-pack.json'), null)
+    if (meta && meta.botProjectLinks && typeof meta.botProjectLinks === 'object') {
+      for (const [folder, link] of Object.entries(meta.botProjectLinks)) {
+        links[folder] = { ...link, packSlug: pack.slug }
       }
     }
   }
@@ -429,11 +509,14 @@ if (cmd === 'status') {
     })
     .map(([folder, link]) => ({ folder, ...link }))
 
+  const statusIdx = readPackStatusIndex()
   console.log(
     JSON.stringify(
       {
         ok: true,
         host: os.hostname(),
+        primaryPack: statusIdx.primaryPack || null,
+        packs: statusIdx.packs || [],
         matchingBots,
         matchingLinks,
         pendingIntents,

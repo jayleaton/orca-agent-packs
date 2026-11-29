@@ -91,19 +91,19 @@
     "settings": [
       {
         "key": "packUrls",
-        "title": "Pack Git URLs",
-        "description": "One Git repository URL per line (HTTPS or SSH). Each pack is cloned to ~/.orca-packs/<pack> on the host that runs the agent.",
+        "title": "Pack Sources",
+        "description": "One Git repository URL (HTTPS or SSH) or local folder path per line, ordered by priority (first is Primary). Leave empty to use the bundled Starter Pack.",
         "type": "string",
         "multiline": true,
-        "placeholder": "https://github.com/jayleaton/agent-pack.git",
+        "placeholder": "https://github.com/your-org/agent-pack.git",
         "default": ""
       },
       {
         "key": "defaultAgent",
         "title": "Default pack agent",
-        "description": "Optional agent slug (for example: cody) used by the command palette when no agent is selected in the panel.",
+        "description": "Optional agent slug (for example: coder) used by the command palette when no agent is selected in the panel.",
         "type": "string",
-        "placeholder": "cody",
+        "placeholder": "coder",
         "default": ""
       }
     ]
