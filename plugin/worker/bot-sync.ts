@@ -125,7 +125,11 @@ export function renderBotSoulForProject(
   project?: { name: string; path?: string },
   agents?: readonly PackAgent[]
 ): string {
-  let body = interpolateProjectTemplate(bot.soul.trim(), project)
+  const maxWorkers = bot.maxParallelWorkers && bot.maxParallelWorkers > 0 ? bot.maxParallelWorkers : 15
+  let body = interpolateProjectTemplate(bot.soul.trim(), project).replace(
+    /\{\{\s*maxParallelWorkers\s*\}\}/gi,
+    String(maxWorkers)
+  )
   const hasRosterPlaceholder = /\{\{\s*agentRoster\s*\}\}/i.test(body)
   if (agents) {
     const rosterMd = formatAgentRosterMarkdown(agents)

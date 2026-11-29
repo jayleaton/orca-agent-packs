@@ -26,6 +26,7 @@ export interface PackBot {
   harness: string
   model?: string
   effort?: string
+  maxParallelWorkers?: number
   skills: string[]
   automations: BotAutomationSpec[]
   soul: string
@@ -383,6 +384,14 @@ export function parseBotMarkdown(
   const description = typeof data.description === 'string' ? data.description.trim() : ''
   const model = typeof data.model === 'string' && data.model.trim() ? data.model.trim() : undefined
   const effort = typeof data.effort === 'string' && data.effort.trim() ? data.effort.trim() : undefined
+  const rawMax = data.maxParallelWorkers ?? data.max_parallel_workers
+  const parsedMax =
+    typeof rawMax === 'number'
+      ? Math.floor(rawMax)
+      : typeof rawMax === 'string' && /^\d+$/.test(rawMax.trim())
+        ? Number.parseInt(rawMax.trim(), 10)
+        : undefined
+  const maxParallelWorkers = parsedMax && parsedMax > 0 ? parsedMax : undefined
   return {
     slug,
     name,
@@ -390,6 +399,7 @@ export function parseBotMarkdown(
     harness,
     ...(model ? { model } : {}),
     ...(effort ? { effort } : {}),
+    ...(maxParallelWorkers ? { maxParallelWorkers } : {}),
     skills: normalizeStringList(data.skills),
     automations: normalizeAutomations(data.automations),
     soul: body,

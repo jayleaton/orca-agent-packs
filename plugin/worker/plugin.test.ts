@@ -180,15 +180,23 @@ test('worker hooks rewrite command on workspace prefix match and prepend instruc
     const packUrl = 'https://example.invalid/demo/pack.git'
     const packSlug = packSlugFromUrl(packUrl)
     const packDir = join(tmpHome, '.orca-packs', packSlug)
+    mkdirSync(join(packDir, '.git'), { recursive: true })
     mkdirSync(join(packDir, 'agents', 'cody'), { recursive: true })
+    mkdirSync(join(packDir, 'agents', 'doug'), { recursive: true })
     mkdirSync(join(packDir, 'skills', 'diagnose'), { recursive: true })
+    mkdirSync(join(packDir, 'skills', 'github-git'), { recursive: true })
     writeFileSync(join(packDir, 'skills', 'diagnose', 'SKILL.md'), '---\nname: diagnose\n---\nDiagnose bugs.\n')
+    writeFileSync(join(packDir, 'skills', 'github-git', 'SKILL.md'), '---\nname: github-git\n---\nGit rules.\n')
     writeFileSync(
       join(packDir, 'agents', 'cody', 'agent.md'),
       `---\nname: Cody\nharness: antigravity\nmodel: gemini-4-neon\neffort: high\nskills:\n  - diagnose\n---\n\nAlways verify against real artifacts.\n`
     )
+    writeFileSync(
+      join(packDir, 'agents', 'doug', 'agent.md'),
+      `---\nname: Doug\nharness: claude\nmodel: claude-opus-5-5\neffort: medium\nskills:\n  - github-git\n---\n\nShip clean PRs.\n`
+    )
     const loaded = loadPackFromDir(packDir, packSlug, packUrl)
-    assert.equal(loaded.agents.length, 1)
+    assert.equal(loaded.agents.length, 2)
 
     const host = mockHost({
       settings: { packUrls: packUrl },
@@ -253,6 +261,44 @@ test('worker hooks rewrite command on workspace prefix match and prepend instruc
     assert.equal(idLaunchRes.kind, 'continue')
     assert.equal(idLaunchRes.event.env.AGENT_PACK_AGENT, 'cody')
 
+    // Concurrent workspace.create.before/after with prefixed git branches (e.g. user/cody-par-1)
+    // must match each worktree to its own agent without LIFO swapping across parallel starts.
+    const parRoot = mkdtempSync(join(tmpdir(), 'orca-agent-packs-par-'))
+    try {
+      const codyWs = join(parRoot, 'cody-par-1')
+      const dougWs = join(parRoot, 'doug-par-1')
+      mkdirSync(codyWs, { recursive: true })
+      mkdirSync(dougWs, { recursive: true })
+      await worker.hooks.fire('workspace.create.before', {
+        kind: 'worktree',
+        projectId: 'proj-1',
+        name: 'cody-par-1'
+      })
+      await worker.hooks.fire('workspace.create.before', {
+        kind: 'worktree',
+        projectId: 'proj-1',
+        name: 'doug-par-1'
+      })
+      await worker.hooks.fire('workspace.create.after', {
+        workspaceId: `proj-1::${codyWs}`,
+        kind: 'worktree',
+        path: codyWs,
+        branch: 'oldbettie/cody-par-1'
+      })
+      await worker.hooks.fire('workspace.create.after', {
+        workspaceId: `proj-1::${dougWs}`,
+        kind: 'worktree',
+        path: dougWs,
+        branch: 'oldbettie/doug-par-1'
+      })
+      assert.ok(existsSync(join(codyWs, '.agents', 'skills', 'diagnose', 'SKILL.md')))
+      assert.ok(!existsSync(join(codyWs, '.agents', 'skills', 'github-git', 'SKILL.md')))
+      assert.ok(existsSync(join(dougWs, '.agents', 'skills', 'github-git', 'SKILL.md')))
+      assert.ok(!existsSync(join(dougWs, '.agents', 'skills', 'diagnose', 'SKILL.md')))
+    } finally {
+      rmSync(parRoot, { recursive: true, force: true })
+    }
+
     assert.deepEqual(worker.refusals, [])
     await worker.deactivate()
   } finally {
@@ -307,6 +353,9 @@ test('provisions harness-native workspace files for Chat UI mode and keeps git s
     const claudeSettings = JSON.parse(readFileSync(join(wsDir, '.claude', 'settings.local.json'), 'utf8'))
     assert.equal(claudeSettings.model, 'claude-opus-5-5')
     assert.equal(claudeSettings.effortLevel, 'medium')
+    assert.equal(claudeSettings.env?.AGENT_PACK_AGENT, 'doug')
+    assert.equal(claudeSettings.env?.AGENT_PACK_NAME, 'Doug')
+    assert.equal(claudeSettings.env?.AGENT_PACK_REPO, 'demo-pack')
     assert.equal(execFileSync('git', ['-C', wsDir, 'status', '--short'], { encoding: 'utf8' }).trim(), '')
 
     const danny = parseAgentMarkdown(
@@ -432,6 +481,7 @@ test('parses, serializes, saves, and syncs pack bots into Orca bot home folders'
       harness: 'claude',
       model: 'claude-opus-5-5',
       effort: 'high',
+      maxParallelWorkers: 12,
       skills: ['diagnose', 'github-git'],
       automations: [
         {
@@ -441,7 +491,7 @@ test('parses, serializes, saves, and syncs pack bots into Orca bot home folders'
           enabled: true
         }
       ],
-      soul: 'You are Captain for {{project}}.\n\n## Roster\n{{agentRoster}}'
+      soul: 'You are Captain for {{project}} (max {{maxParallelWorkers}} workers).\n\n## Roster\n{{agentRoster}}'
     })
     const parsed = parseBotMarkdown(md, 'captain', 'demo-pack', 'https://example.invalid/pack.git')
     assert.ok(parsed)
@@ -449,6 +499,7 @@ test('parses, serializes, saves, and syncs pack bots into Orca bot home folders'
     assert.equal(parsed.harness, 'claude')
     assert.equal(parsed.model, 'claude-opus-5-5')
     assert.equal(parsed.effort, 'high')
+    assert.equal(parsed.maxParallelWorkers, 12)
     assert.deepEqual(parsed.skills, ['diagnose', 'github-git'])
     assert.equal(parsed.automations.length, 1)
     assert.equal(parsed.automations[0]?.schedule, '0 */2 * * *')
@@ -496,7 +547,7 @@ test('parses, serializes, saves, and syncs pack bots into Orca bot home folders'
     })
     assert.equal(synced.synced, true)
     const soulOut = readFileSync(join(botHome, 'SOUL.md'), 'utf8')
-    assert.ok(soulOut.includes('You are Captain for orca-agent-packs.'))
+    assert.ok(soulOut.includes('You are Captain for orca-agent-packs (max 12 workers).'))
     assert.ok(soulOut.includes('`cody` (**Cody**): harness `antigravity`, model `gemini-4-neon`, effort `high`'))
     assert.ok(soulOut.includes('`doug` (**Doug**): harness `claude`, model `claude-opus-5-5`, effort `medium`'))
     assert.ok(!soulOut.includes('{{agentRoster}}'))

@@ -191,6 +191,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       harness: bot.harness,
       ...(bot.model ? { model: bot.model } : {}),
       ...(bot.effort ? { effort: bot.effort } : {}),
+      ...(bot.maxParallelWorkers ? { maxParallelWorkers: bot.maxParallelWorkers } : {}),
       skills: bot.skills,
       automations: bot.automations,
       packSlug: bot.packSlug,
@@ -648,16 +649,21 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   orca.hooks.on('workspace.create.after', (event) => {
     pruneStaleState()
-    let matchedName = event.branch || basename(event.path)
+    const pathBase = event.path ? basename(event.path) : ''
+    const branchLeaf = event.branch ? event.branch.split('/').pop() || '' : ''
+    let matchedName = pathBase || branchLeaf || event.branch
     const idx = pendingCreates.findIndex(
-      (c) => (c.branch && c.branch === event.branch) || c.name === event.branch
+      (c) =>
+        (c.branch && c.branch === event.branch) ||
+        c.name === event.branch ||
+        (pathBase && c.name === pathBase) ||
+        (branchLeaf && c.name === branchLeaf)
     )
     if (idx !== -1) {
       matchedName = pendingCreates[idx].name
       pendingCreates.splice(idx, 1)
-    } else if (pendingCreates.length > 0) {
-      const latest = pendingCreates.pop()!
-      matchedName = latest.name
+    } else if (!matchedName && pendingCreates.length === 1) {
+      matchedName = pendingCreates.pop()!.name
     }
     const record: WorkspaceRecord = {
       id: event.workspaceId,
@@ -946,6 +952,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
     const packDir = pack?.dir ?? localPackDir(req.packSlug)
     const packUrl = pack?.url ?? status?.url ?? ''
+    const existingBot = req.originalSlug ? botsBySlug.get(slugify(req.originalSlug)) : undefined
     const saved = await saveBotToPack({
       packDir,
       packSlug: req.packSlug,
@@ -958,6 +965,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         harness: req.harness,
         model: req.model,
         effort: req.effort,
+        maxParallelWorkers: req.maxParallelWorkers ?? existingBot?.maxParallelWorkers,
         skills: req.skills,
         automations: req.automations,
         soul: req.soul
