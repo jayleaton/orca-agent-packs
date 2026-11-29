@@ -1,7 +1,10 @@
-import { execFileSync } from 'node:child_process'
+import { execFile } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { promisify } from 'node:util'
+
+const execFileAsync = promisify(execFile)
 
 const POSIX_MARKER_START = '# >>> orca-agent-packs agy shim >>>'
 const POSIX_MARKER_END = '# <<< orca-agent-packs agy shim <<<'
@@ -18,21 +21,38 @@ export function buildPosixAgyShimScript(): string {
     '# Managed by orca-agent-packs: route agy through Agent Storage CLI-Proxy when present,',
     '# falling back to the stock Antigravity CLI without touching ~/.local/bin/agy.',
     'SHIM_DIR=$(CDPATH= cd -- "$(dirname "$0")" && pwd)',
-    'for _candidate in \\',
-    '  "$HOME/Library/Application Support/agent-storage/bin/agy" \\',
-    '  "$HOME/.local/share/agent-storage/bin/agy" \\',
-    '  "${LOCALAPPDATA:+$LOCALAPPDATA/agent-storage/bin/agy.exe}" \\',
-    '  "$HOME/.local/bin/agy" \\',
-    '  "${LOCALAPPDATA:+$LOCALAPPDATA/agy/bin/agy.exe}"; do',
-    '  if [ -n "$_candidate" ] && [ -x "$_candidate" ]; then',
-    '    exec "$_candidate" "$@"',
-    '  fi',
-    'done',
+    'NEW_PATH=""',
     'OLD_IFS=$IFS',
     'IFS=:',
     'for _dir in $PATH; do',
     '  [ -z "$_dir" ] && continue',
     '  [ "$_dir" = "$SHIM_DIR" ] && continue',
+    '  NEW_PATH="${NEW_PATH:+$NEW_PATH:}$_dir"',
+    'done',
+    'IFS=$OLD_IFS',
+    'if [ "${ORCA_PACKS_AGY_SHIM:-}" != "1" ]; then',
+    '  for _launcher in \\',
+    '    "$HOME/Library/Application Support/agent-storage/bin/agy" \\',
+    '    "$HOME/.local/share/agent-storage/bin/agy" \\',
+    '    "${LOCALAPPDATA:+$LOCALAPPDATA/agent-storage/bin/agy.exe}"; do',
+    '    if [ -n "$_launcher" ] && [ -x "$_launcher" ]; then',
+    '      export PATH="$NEW_PATH"',
+    '      export ORCA_PACKS_AGY_SHIM=1',
+    '      exec "$_launcher" "$@"',
+    '    fi',
+    '  done',
+    'fi',
+    'export PATH="$NEW_PATH"',
+    'for _stock in \\',
+    '  "$HOME/.local/bin/agy" \\',
+    '  "${LOCALAPPDATA:+$LOCALAPPDATA/agy/bin/agy.exe}"; do',
+    '  if [ -n "$_stock" ] && [ -x "$_stock" ]; then',
+    '    exec "$_stock" "$@"',
+    '  fi',
+    'done',
+    'IFS=:',
+    'for _dir in $NEW_PATH; do',
+    '  [ -z "$_dir" ] && continue',
     '  if [ -x "$_dir/agy" ]; then',
     '    IFS=$OLD_IFS',
     '    exec "$_dir/agy" "$@"',
@@ -48,19 +68,26 @@ export function buildPosixAgyShimScript(): string {
 export function buildWindowsAgyCmdShim(): string {
   return [
     '@echo off',
-    'setlocal',
-    'if exist "%LOCALAPPDATA%\\agent-storage\\bin\\agy.exe" (',
-    '  "%LOCALAPPDATA%\\agent-storage\\bin\\agy.exe" %*',
-    '  exit /b %ERRORLEVEL%',
+    'setlocal EnableDelayedExpansion',
+    'set "_SHIM=%~dp0"',
+    'set "_SHIM_NO_SLASH=%_SHIM:~0,-1%"',
+    'set "PATH=!PATH:%_SHIM%;=!"',
+    'set "PATH=!PATH:%_SHIM_NO_SLASH%;=!"',
+    'if not "%ORCA_PACKS_AGY_SHIM%"=="1" (',
+    '  if exist "%LOCALAPPDATA%\\agent-storage\\bin\\agy.exe" (',
+    '    set "ORCA_PACKS_AGY_SHIM=1"',
+    '    "%LOCALAPPDATA%\\agent-storage\\bin\\agy.exe" %*',
+    '    exit /b !ERRORLEVEL!',
+    '  )',
     ')',
     'if exist "%LOCALAPPDATA%\\agy\\bin\\agy.exe" (',
     '  "%LOCALAPPDATA%\\agy\\bin\\agy.exe" %*',
-    '  exit /b %ERRORLEVEL%',
+    '  exit /b !ERRORLEVEL!',
     ')',
     'for /f "delims=" %%I in (\'where agy.exe 2^>nul\') do (',
     '  if /i not "%%~dpI"=="%~dp0" (',
     '    "%%~fI" %*',
-    '    exit /b %ERRORLEVEL%',
+    '    exit /b !ERRORLEVEL!',
     '  )',
     ')',
     'echo agy: Antigravity CLI not found 1>&2',
@@ -112,26 +139,17 @@ function psSingleQuote(value: string): string {
   return `'${value.replace(/'/g, "''")}'`
 }
 
-function resolveWindowsDocumentsDirs(home: string, querySystem: boolean): string[] {
+function resolveWindowsDocumentsDirs(home: string): string[] {
   const dirs = new Set<string>([join(home, 'Documents'), join(home, 'OneDrive', 'Documents')])
-  if (querySystem) {
-    try {
-      const actual = execFileSync(
-        'powershell.exe',
-        ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', "[Environment]::GetFolderPath('MyDocuments')"],
-        { timeout: 5000, encoding: 'utf8' }
-      ).trim()
-      if (actual) dirs.add(actual)
-    } catch {
-      // Fall back to standard Documents paths.
-    }
+  if (process.env.OneDrive) {
+    dirs.add(join(process.env.OneDrive, 'Documents'))
   }
   return [...dirs]
 }
 
-function updateWindowsPowerShellProfiles(home: string, binDir: string, querySystem: boolean): string[] {
+function updateWindowsPowerShellProfiles(home: string, binDir: string): string[] {
   const updated: string[] = []
-  const docsDirs = resolveWindowsDocumentsDirs(home, querySystem)
+  const docsDirs = resolveWindowsDocumentsDirs(home)
   const profilePaths: string[] = []
   for (const docsDir of docsDirs) {
     if (!existsSync(docsDir) && docsDir !== join(home, 'Documents')) continue
@@ -163,7 +181,7 @@ function updateWindowsPowerShellProfiles(home: string, binDir: string, querySyst
   return updated
 }
 
-function prependWindowsUserPath(binDir: string): boolean {
+export async function prependWindowsUserPathAsync(binDir: string): Promise<boolean> {
   const psScript = [
     `$bin = ${psSingleQuote(binDir)}`,
     '$normBin = $bin.TrimEnd("\\").ToLowerInvariant()',
@@ -176,10 +194,10 @@ function prependWindowsUserPath(binDir: string): boolean {
     '[Environment]::SetEnvironmentVariable("Path", ($filtered -join ";"), "User")'
   ].join('; ')
   try {
-    execFileSync(
+    await execFileAsync(
       'powershell.exe',
       ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', psScript],
-      { timeout: 8000, stdio: 'ignore' }
+      { timeout: 15_000 }
     )
     return true
   } catch {
@@ -234,9 +252,11 @@ export function ensureAgyShim(opts?: {
   if (updateUserPath) {
     if (platform === 'win32') {
       const querySystem = !opts?.home && process.env.ORCA_PACKS_SKIP_REGISTRY_PATH !== '1'
-      updatedProfiles = updateWindowsPowerShellProfiles(home, binDir, querySystem)
+      updatedProfiles = updateWindowsPowerShellProfiles(home, binDir)
       if (querySystem) {
-        updatedWindowsUserPath = prependWindowsUserPath(binDir)
+        // Update HKCU User Path asynchronously so plugin activate() stays well under Orca's timeout.
+        void prependWindowsUserPathAsync(binDir)
+        updatedWindowsUserPath = true
       }
     } else {
       updatedProfiles = updatePosixShellProfiles(home)
