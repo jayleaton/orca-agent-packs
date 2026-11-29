@@ -19,6 +19,18 @@ export interface BotAutomationSpec {
   enabled?: boolean
 }
 
+export type UpstreamUpdatePolicy = 'auto' | 'notify' | 'off'
+
+export interface UpstreamFileUpdate {
+  path: string
+  status: 'A' | 'M' | 'D'
+  itemKind: 'agent' | 'bot' | 'skill' | 'other'
+  itemSlug?: string
+  pinned: boolean
+  hasConflict: boolean
+  diff: string
+}
+
 export interface PackAgentSummary {
   slug: string
   name: string
@@ -35,6 +47,7 @@ export interface PackAgentSummary {
   instructions: string
   instructionsPreview: string
   hasLocalChanges: boolean
+  pinned?: boolean
 }
 
 export interface PackBotSummary {
@@ -52,6 +65,7 @@ export interface PackBotSummary {
   soul: string
   soulPreview: string
   hasLocalChanges: boolean
+  pinned?: boolean
 }
 
 export interface InstalledOrcaBotSummary {
@@ -69,15 +83,29 @@ export interface InstalledOrcaBotSummary {
 export interface PackSummary {
   slug: string
   url: string
+  role: 'mine' | 'upstream'
+  canPush: boolean
   status: 'ready' | 'syncing' | 'error'
   error?: string
   recoveryNote?: string
+  commitSha?: string
+  commitSubject?: string
   lastSyncedAt?: number
   agentCount: number
   botCount: number
   skillCount: number
   skills: string[]
   hasLocalChanges: boolean
+  pendingSyncCount: number
+  pendingSyncItems?: string[]
+  upstreamUrl?: string
+  updatePolicy: UpstreamUpdatePolicy
+  pinnedAgents: string[]
+  pinnedBots: string[]
+  upstreamHeadSha?: string
+  upstreamUpdates: UpstreamFileUpdate[]
+  upstreamSkipped?: boolean
+  upstreamError?: string
 }
 
 export interface WorkspaceRecordEntry {
@@ -136,6 +164,14 @@ export interface SaveAgentRequest {
   instructions: string
 }
 
+export interface SaveSkillRequest {
+  packSlug: string
+  slug: string
+  name?: string
+  description?: string
+  content: string
+}
+
 export interface SaveAgentResponse {
   snapshot: PacksSnapshot
   slug: string
@@ -174,9 +210,30 @@ export interface SyncBotActionResponse {
   message: string
 }
 
+export interface MakeItMineResponse {
+  snapshot: PacksSnapshot
+  newUrl: string
+  newPackSlug: string
+  upstreamUrl: string
+  message: string
+}
+
+export interface AcceptUpstreamResponse {
+  snapshot: PacksSnapshot
+  appliedPaths: string[]
+  skippedPinned: string[]
+  conflictsRemaining: string[]
+  pushed: boolean
+  message: string
+}
+
 declare module 'orca' {
   interface PluginRequests {
     'packs.state': {
+      input?: Record<string, never>
+      output: PacksSnapshot
+    }
+    'packs.panelOpened': {
       input?: Record<string, never>
       output: PacksSnapshot
     }
@@ -218,6 +275,10 @@ declare module 'orca' {
       input: SaveAgentRequest
       output: SaveAgentResponse
     }
+    'packs.saveSkill': {
+      input: SaveSkillRequest
+      output: SaveAgentResponse
+    }
     'packs.resetAgentOverride': {
       input: { packSlug: string; slug: string }
       output: PacksSnapshot
@@ -228,6 +289,34 @@ declare module 'orca' {
     }
     'packs.resetBotOverride': {
       input: { packSlug: string; slug: string }
+      output: PacksSnapshot
+    }
+    'packs.retryPendingSync': {
+      input: { packSlug: string }
+      output: { snapshot: PacksSnapshot; pushed: boolean; message: string }
+    }
+    'packs.makeItMine': {
+      input: { packSlug: string; repoName?: string; targetUrl?: string }
+      output: MakeItMineResponse
+    }
+    'packs.setUpdatePolicy': {
+      input: { packSlug: string; updatePolicy: UpstreamUpdatePolicy }
+      output: PacksSnapshot
+    }
+    'packs.togglePin': {
+      input: { packSlug: string; kind: 'agent' | 'bot'; slug: string; pinned: boolean }
+      output: PacksSnapshot
+    }
+    'packs.acceptUpstreamUpdates': {
+      input: {
+        packSlug: string
+        paths?: string[]
+        conflictResolution?: 'keep-mine' | 'use-upstream'
+      }
+      output: AcceptUpstreamResponse
+    }
+    'packs.skipUpstreamUpdates': {
+      input: { packSlug: string }
       output: PacksSnapshot
     }
     'packs.createProjectBot': {
