@@ -293,7 +293,8 @@ export async function runOrcaCli(args: string[]): Promise<string> {
     try {
       const { stdout } = await execFileAsync(bin, args, {
         timeout: 15_000,
-        maxBuffer: 4 * 1024 * 1024
+        maxBuffer: 4 * 1024 * 1024,
+        windowsHide: true
       })
       return stdout
     } catch (error) {

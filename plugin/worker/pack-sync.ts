@@ -67,7 +67,8 @@ async function gitRun(
 ): Promise<{ stdout: string; stderr: string }> {
   return execFileAsync('git', ['-C', dir, ...args], {
     timeout,
-    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' }
+    windowsHide: true,
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' }
   })
 }
 
@@ -252,7 +253,8 @@ export async function syncPackGitRepo(
   }
   await execFileAsync('git', ['clone', '-q', url, dir], {
     timeout,
-    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' }
+    windowsHide: true,
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' }
   })
   const head = await readPackHeadInfo(dir, timeout)
   return { slug, url, dir, ...head }

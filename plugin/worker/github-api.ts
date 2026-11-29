@@ -32,12 +32,15 @@ export function parseGitHubOwnerRepo(url: string): GitHubOwnerRepo | null {
   return null
 }
 
+const GITHUB_FETCH_TIMEOUT_MS = 15_000
+
 function readGitCredentialToken(cwd: string): Promise<string | null> {
   return new Promise((resolve) => {
     try {
       const child = spawn('git', ['-C', cwd, 'credential', 'fill'], {
         stdio: ['pipe', 'pipe', 'ignore'],
-        env: { ...process.env, GIT_TERMINAL_PROMPT: '0' }
+        windowsHide: true,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' }
       })
       let stdout = ''
       const timer = setTimeout(() => {
@@ -78,7 +81,8 @@ export async function getGitHubToken(cwd: string): Promise<string | null> {
     const { stdout } = await execFileAsync('gh', ['auth', 'token'], {
       cwd,
       timeout: 5000,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' }
+      windowsHide: true,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' }
     })
     const tok = stdout.trim()
     if (tok) return tok
@@ -100,7 +104,8 @@ function githubHeaders(token: string): Record<string, string> {
 export async function getGitHubViewerLogin(token: string): Promise<string | undefined> {
   try {
     const resp = await fetch('https://api.github.com/user', {
-      headers: githubHeaders(token)
+      headers: githubHeaders(token),
+      signal: AbortSignal.timeout(GITHUB_FETCH_TIMEOUT_MS)
     })
     if (!resp.ok) return undefined
     const data = (await resp.json()) as { login?: string }
@@ -128,7 +133,10 @@ export async function getGitHubRepoAccess(
   try {
     const headers = githubHeaders(token)
     const [repoResp, viewerLogin] = await Promise.all([
-      fetch(`https://api.github.com/repos/${ownerRepo.owner}/${ownerRepo.repo}`, { headers }),
+      fetch(`https://api.github.com/repos/${ownerRepo.owner}/${ownerRepo.repo}`, {
+        headers,
+        signal: AbortSignal.timeout(GITHUB_FETCH_TIMEOUT_MS)
+      }),
       getGitHubViewerLogin(token)
     ])
     if (!repoResp.ok) {
