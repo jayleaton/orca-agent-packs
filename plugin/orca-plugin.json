@@ -30,6 +30,11 @@
         "when": "workspace"
       },
       {
+        "id": "apply-to-workspace",
+        "title": "Apply pack agent to workspace (Chat UI)",
+        "when": "workspace"
+      },
+      {
         "id": "sync-packs",
         "title": "Sync agent packs",
         "when": "global"

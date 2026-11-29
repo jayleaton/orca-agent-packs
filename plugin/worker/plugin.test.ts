@@ -1,4 +1,5 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
@@ -7,6 +8,7 @@ import { extractWorkspacePathFromId, matchAgentByLabel } from './main'
 import { loadPackFromDir, parseAgentMarkdown } from './pack-parser'
 import { packSlugFromUrl, parsePackUrls } from './pack-sync'
 import { buildPackLaunchCommand } from './shell-builder'
+import { provisionWorkspaceForAgent } from './workspace-provisioner'
 
 function posixScript(command: string): string {
   const b64 = /FromBase64String\('([A-Za-z0-9+/=]+)'\)/.exec(command)?.[1]
@@ -245,5 +247,66 @@ test('worker hooks rewrite command on workspace prefix match and prepend instruc
       else process.env[key] = value
     }
     rmSync(tmpHome, { recursive: true, force: true })
+  }
+})
+
+test('provisions harness-native workspace files for Chat UI mode and keeps git status clean', () => {
+  const root = mkdtempSync(join(tmpdir(), 'orca-agent-packs-provision-'))
+  try {
+    const packDir = join(root, 'pack')
+    const wsDir = join(root, 'repo')
+    mkdirSync(join(packDir, 'skills', 'diagnose'), { recursive: true })
+    mkdirSync(join(packDir, 'skills', 'github-git'), { recursive: true })
+    writeFileSync(join(packDir, 'skills', 'diagnose', 'SKILL.md'), '---\nname: diagnose\n---\n')
+    writeFileSync(join(packDir, 'skills', 'github-git', 'SKILL.md'), '---\nname: github-git\n---\n')
+    mkdirSync(wsDir, { recursive: true })
+    execFileSync('git', ['init', '-q', wsDir])
+
+    const cody = parseAgentMarkdown(
+      `---\nname: Cody\nharness: antigravity\nmodel: gemini-4-neon\neffort: high\nskills:\n  - diagnose\nmcp:\n  docs:\n    url: https://mcp.example.com/mcp\n---\n\nAlways verify against real artifacts.\n`,
+      'cody',
+      'demo-pack',
+      'https://example.invalid/demo/pack.git'
+    )!
+    const codyRes = provisionWorkspaceForAgent({ workspacePath: wsDir, packDir, agent: cody })
+    assert.equal(codyRes.applied, true)
+    assert.ok(existsSync(join(wsDir, '.agents', 'skills', 'diagnose', 'SKILL.md')))
+    assert.ok(!existsSync(join(wsDir, '.agents', 'skills', 'github-git')))
+    const agyRule = readFileSync(join(wsDir, '.agents', 'rules', 'agent-pack.md'), 'utf8')
+    assert.ok(agyRule.includes('trigger: always_on'))
+    assert.ok(agyRule.includes('<agent-instructions agent="Cody">'))
+    assert.ok(existsSync(join(wsDir, '.agents', 'plugins', 'orca-pack', 'mcp_config.json')))
+    assert.equal(execFileSync('git', ['-C', wsDir, 'status', '--short'], { encoding: 'utf8' }).trim(), '')
+
+    const doug = parseAgentMarkdown(
+      `---\nname: Doug\nharness: claude\nmodel: claude-opus-5-5\neffort: medium\nskills:\n  - github-git\n---\n\nShip clean PRs.\n`,
+      'doug',
+      'demo-pack',
+      'https://example.invalid/demo/pack.git'
+    )!
+    const dougRes = provisionWorkspaceForAgent({ workspacePath: wsDir, packDir, agent: doug })
+    assert.equal(dougRes.applied, true)
+    assert.ok(!existsSync(join(wsDir, '.agents', 'rules', 'agent-pack.md')))
+    assert.ok(existsSync(join(wsDir, '.claude', 'skills', 'github-git', 'SKILL.md')))
+    assert.ok(!existsSync(join(wsDir, '.agents', 'skills', 'diagnose')))
+    assert.ok(readFileSync(join(wsDir, 'CLAUDE.local.md'), 'utf8').includes('<agent-instructions agent="Doug">'))
+    const claudeSettings = JSON.parse(readFileSync(join(wsDir, '.claude', 'settings.local.json'), 'utf8'))
+    assert.equal(claudeSettings.model, 'claude-opus-5-5')
+    assert.equal(claudeSettings.effortLevel, 'medium')
+    assert.equal(execFileSync('git', ['-C', wsDir, 'status', '--short'], { encoding: 'utf8' }).trim(), '')
+
+    const danny = parseAgentMarkdown(
+      `---\nname: Danny\nharness: opencode\nmodel: opencode-go/glm-5.3\nskills:\n  - diagnose\n---\n\nIterate quickly.\n`,
+      'danny',
+      'demo-pack',
+      'https://example.invalid/demo/pack.git'
+    )!
+    provisionWorkspaceForAgent({ workspacePath: wsDir, packDir, agent: danny })
+    const ocCfg = JSON.parse(readFileSync(join(wsDir, '.opencode', 'opencode.json'), 'utf8'))
+    assert.equal(ocCfg.model, 'opencode-go/glm-5.3')
+    assert.deepEqual(ocCfg.instructions, ['.opencode/agent-pack-instructions.md'])
+    assert.equal(execFileSync('git', ['-C', wsDir, 'status', '--short'], { encoding: 'utf8' }).trim(), '')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
   }
 })
