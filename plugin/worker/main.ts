@@ -2051,6 +2051,28 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         body: `Applied ${template.slug} SOUL.md, skills, settings, and automations${scopeLabel}.`
       })
       .catch(() => undefined)
+    if (wanted.notifyBot?.trim()) {
+      const targetBot = wanted.notifyBot.trim()
+      const commitInfo = linkResult.commitSha ? ` (pack commit ${linkResult.commitSha})` : ''
+      const body =
+        `Bot "${matched.name}" (folder=${matched.folder}, id=${matched.id}) has been created and synced from template "${template.slug}"` +
+        `${scopeLabel}${commitInfo}. Proceed with post-create verification now.`
+      void execFileAsync(
+        'orca',
+        [
+          'orchestration',
+          'send',
+          '--to',
+          `bot:${targetBot}`,
+          '--subject',
+          `Bot synced: ${matched.name}`,
+          '--body',
+          body,
+          '--json'
+        ],
+        { timeout: 10_000 }
+      ).catch(() => undefined)
+    }
     return true
   }
 
