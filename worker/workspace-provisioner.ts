@@ -285,32 +285,40 @@ export function provisionWorkspaceForAgent(args: {
         notes
       )
     }
-    if (agent.model || agent.effort) {
-      const rel = '.claude/settings.local.json'
-      if (!isTrackedByGit(workspacePath, rel)) {
-        const abs = join(workspacePath, rel)
-        let current: Record<string, unknown> = {}
-        if (existsSync(abs)) {
-          try {
-            const parsed = JSON.parse(readFileSync(abs, 'utf8'))
-            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-              current = parsed as Record<string, unknown>
-            }
-          } catch {
-            current = {}
+    const rel = '.claude/settings.local.json'
+    if (!isTrackedByGit(workspacePath, rel)) {
+      const abs = join(workspacePath, rel)
+      let current: Record<string, unknown> = {}
+      if (existsSync(abs)) {
+        try {
+          const parsed = JSON.parse(readFileSync(abs, 'utf8'))
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            current = parsed as Record<string, unknown>
           }
+        } catch {
+          current = {}
         }
-        if (agent.model) current.model = agent.model
-        if (agent.effort) current.effortLevel = agent.effort
-        writeManagedFile(
-          workspacePath,
-          rel,
-          `${JSON.stringify(current, null, 2)}\n`,
-          writtenPaths,
-          excludeEntries,
-          notes
-        )
       }
+      if (agent.model) current.model = agent.model
+      if (agent.effort) current.effortLevel = agent.effort
+      const prevEnv =
+        current.env && typeof current.env === 'object' && !Array.isArray(current.env)
+          ? (current.env as Record<string, unknown>)
+          : {}
+      current.env = {
+        ...prevEnv,
+        AGENT_PACK_AGENT: agent.slug,
+        AGENT_PACK_NAME: agent.name,
+        AGENT_PACK_REPO: agent.packSlug
+      }
+      writeManagedFile(
+        workspacePath,
+        rel,
+        `${JSON.stringify(current, null, 2)}\n`,
+        writtenPaths,
+        excludeEntries,
+        notes
+      )
     }
     if (hasMcp) {
       writeManagedFile(
