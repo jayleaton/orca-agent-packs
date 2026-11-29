@@ -18,12 +18,17 @@
       {
         "id": "packs",
         "title": "Agent Packs",
-        "icon": "package",
+        "icon": "bot",
         "entry": "src/panel.tsx",
         "ui": "components"
       }
     ],
     "commands": [
+      {
+        "id": "open-panel",
+        "title": "Open Agent Packs",
+        "when": "global"
+      },
       {
         "id": "launch-from-pack",
         "title": "Launch agent from pack…",

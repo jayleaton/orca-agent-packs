@@ -21,10 +21,13 @@ export interface PackAgentSummary {
   effort?: string
   fallbacks: AgentFallbackSpec[]
   skills: string[]
+  mcp: Record<string, McpServerSpec>
   mcpServers: string[]
   packSlug: string
   packUrl: string
+  instructions: string
   instructionsPreview: string
+  hasLocalChanges: boolean
 }
 
 export interface PackSummary {
@@ -35,6 +38,8 @@ export interface PackSummary {
   lastSyncedAt?: number
   agentCount: number
   skillCount: number
+  skills: string[]
+  hasLocalChanges: boolean
 }
 
 export interface PacksSnapshot {
@@ -51,6 +56,31 @@ export interface PacksSnapshot {
   } | null
 }
 
+export interface SaveAgentRequest {
+  packSlug: string
+  originalSlug?: string
+  slug: string
+  name: string
+  description: string
+  harness: string
+  model?: string
+  effort?: string
+  skills: string[]
+  mcp: Record<string, McpServerSpec>
+  instructions: string
+}
+
+export interface SaveAgentResponse {
+  snapshot: PacksSnapshot
+  slug: string
+  pushed: boolean
+  viaPr?: boolean
+  prUrl?: string
+  commitSha?: string
+  hasLocalChanges: boolean
+  message: string
+}
+
 declare module 'orca' {
   interface PluginRequests {
     'packs.state': {
@@ -65,6 +95,14 @@ declare module 'orca' {
       input: { packUrls: string }
       output: PacksSnapshot
     }
+    'packs.addPackUrl': {
+      input: { url: string }
+      output: PacksSnapshot
+    }
+    'packs.removePackUrl': {
+      input: { url: string }
+      output: PacksSnapshot
+    }
     'packs.select': {
       input: { slug: string | null }
       output: { selectedAgentSlug: string | null }
@@ -75,7 +113,21 @@ declare module 'orca' {
     }
     'packs.apply': {
       input: { slug: string; workspacePath?: string }
-      output: { applied: boolean; agentSlug: string; workspacePath: string; writtenPaths: string[]; notes: string[] }
+      output: {
+        applied: boolean
+        agentSlug: string
+        workspacePath: string
+        writtenPaths: string[]
+        notes: string[]
+      }
+    }
+    'packs.saveAgent': {
+      input: SaveAgentRequest
+      output: SaveAgentResponse
+    }
+    'packs.resetAgentOverride': {
+      input: { packSlug: string; slug: string }
+      output: PacksSnapshot
     }
   }
   interface PluginPanelEvents {

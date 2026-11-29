@@ -8,6 +8,12 @@ import { extractWorkspacePathFromId, matchAgentByLabel } from './main'
 import { loadPackFromDir, parseAgentMarkdown } from './pack-parser'
 import { packSlugFromUrl, parsePackUrls } from './pack-sync'
 import { buildPackLaunchCommand } from './shell-builder'
+import {
+  loadPackWithOverrides,
+  removeLocalAgentOverride,
+  saveAgentToPack,
+  serializeAgentMarkdown
+} from './pack-writer'
 import { provisionWorkspaceForAgent } from './workspace-provisioner'
 
 function posixScript(command: string): string {
@@ -306,6 +312,103 @@ test('provisions harness-native workspace files for Chat UI mode and keeps git s
     assert.equal(ocCfg.model, 'opencode-go/glm-5.3')
     assert.deepEqual(ocCfg.instructions, ['.opencode/agent-pack-instructions.md'])
     assert.equal(execFileSync('git', ['-C', wsDir, 'status', '--short'], { encoding: 'utf8' }).trim(), '')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('serializes agent.md cleanly, commits & pushes to writable repo, and falls back to local override', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'orca-agent-packs-writer-'))
+  try {
+    const md = serializeAgentMarkdown({
+      slug: 'cody',
+      name: 'Cody',
+      description: 'Code & research',
+      harness: 'antigravity',
+      model: 'gemini-4-neon',
+      effort: 'high',
+      skills: ['diagnose', 'github-git'],
+      mcp: { docs: { url: 'https://mcp.example.com/mcp' } },
+      instructions: 'Be thorough.'
+    })
+    const reparsed = parseAgentMarkdown(md, 'cody', 'p', 'u')
+    assert.ok(reparsed)
+    assert.equal(reparsed.name, 'Cody')
+    assert.equal(reparsed.model, 'gemini-4-neon')
+    assert.equal(reparsed.effort, 'high')
+    assert.deepEqual(reparsed.skills, ['diagnose', 'github-git'])
+    assert.equal(reparsed.mcp.docs?.url, 'https://mcp.example.com/mcp')
+    assert.equal(reparsed.instructions, 'Be thorough.')
+
+    // Writable bare remote: saveAgentToPack should commit and push cleanly.
+    const bareRemote = join(root, 'remote.git')
+    const cloneDir = join(root, 'clone')
+    const homeDir = join(root, 'home')
+    mkdirSync(bareRemote, { recursive: true })
+    mkdirSync(homeDir, { recursive: true })
+    execFileSync('git', ['init', '--bare', '-q', bareRemote])
+    execFileSync('git', ['clone', '-q', bareRemote, cloneDir])
+    execFileSync('git', ['-C', cloneDir, 'config', 'user.name', 'Test User'])
+    execFileSync('git', ['-C', cloneDir, 'config', 'user.email', 'test@example.com'])
+    writeFileSync(join(cloneDir, 'README.md'), '# Pack\n')
+    execFileSync('git', ['-C', cloneDir, 'add', 'README.md'])
+    execFileSync('git', ['-C', cloneDir, 'commit', '-q', '-m', 'init'])
+    execFileSync('git', ['-C', cloneDir, 'push', '-q', 'origin', 'HEAD'])
+
+    const pushed = await saveAgentToPack({
+      packDir: cloneDir,
+      packSlug: 'demo-pack',
+      packUrl: bareRemote,
+      home: homeDir,
+      input: {
+        slug: 'cody',
+        name: 'Cody',
+        description: 'Edited',
+        harness: 'antigravity',
+        model: 'gemini-4-neon',
+        effort: 'high',
+        skills: ['diagnose'],
+        mcp: {},
+        instructions: 'Updated instructions.'
+      }
+    })
+    assert.equal(pushed.pushed, true)
+    assert.equal(pushed.hasLocalChanges, false)
+    assert.ok(pushed.commitSha)
+
+    // Unpushable remote: should reset clone and store local override with hasLocalChanges = true.
+    execFileSync('git', ['-C', cloneDir, 'remote', 'set-url', 'origin', join(root, 'missing.git')])
+    const overrideRes = await saveAgentToPack({
+      packDir: cloneDir,
+      packSlug: 'demo-pack',
+      packUrl: bareRemote,
+      home: homeDir,
+      originalSlug: 'cody',
+      input: {
+        slug: 'cody',
+        name: 'Cody Local',
+        description: 'Local edit',
+        harness: 'antigravity',
+        model: 'gemini-4-neon',
+        effort: 'xhigh',
+        skills: ['diagnose'],
+        mcp: {},
+        instructions: 'Local override instructions.'
+      }
+    })
+    assert.equal(overrideRes.pushed, false)
+    assert.equal(overrideRes.hasLocalChanges, true)
+
+    const overlaid = loadPackWithOverrides(cloneDir, 'demo-pack', bareRemote, homeDir)
+    assert.equal(overlaid.hasLocalChanges, true)
+    assert.equal(overlaid.agents[0]?.name, 'Cody Local')
+    assert.equal(overlaid.agents[0]?.effort, 'xhigh')
+    assert.equal(overlaid.agents[0]?.hasLocalChanges, true)
+
+    assert.equal(removeLocalAgentOverride('demo-pack', 'cody', homeDir), true)
+    const restored = loadPackWithOverrides(cloneDir, 'demo-pack', bareRemote, homeDir)
+    assert.equal(Boolean(restored.hasLocalChanges), false)
+    assert.equal(restored.agents[0]?.name, 'Cody')
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
