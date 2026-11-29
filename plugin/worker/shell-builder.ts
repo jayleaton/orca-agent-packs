@@ -319,17 +319,26 @@ export function buildPackLaunchCommand(args: {
   launchedHarness: string
   originalCommand: string
   windowsPowerShell?: boolean
+  packDir?: string
 }): string {
-  const { agent, launchedHarness, originalCommand, windowsPowerShell } = args
+  const { agent, launchedHarness, originalCommand, windowsPowerShell, packDir } = args
   const lines: string[] = []
-  const packDirExpr = `"$HOME/.orca-packs/${agent.packSlug}"`
+  const isRemoteGitUrl =
+    /^(?:https?:\/\/|ssh:\/\/|git@|git:\/\/)/i.test(agent.packUrl) ||
+    /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(agent.packUrl.trim())
 
-  // 1. Clone or update pack repository on the execution host.
-  lines.push(`_op_dir=${packDirExpr}`)
-  lines.push(
-    `if [ -d "$_op_dir/.git" ]; then git -C "$_op_dir" pull --ff-only -q 2>/dev/null || true; ` +
-      `else mkdir -p "$HOME/.orca-packs" && git clone --depth 1 -q ${shQuote(agent.packUrl)} "$_op_dir" 2>/dev/null || true; fi`
-  )
+  // 1. Resolve pack directory on the execution host (clone/pull for remote git URLs; direct path for local/starter packs).
+  if (isRemoteGitUrl) {
+    const packDirExpr = `"$HOME/.orca-packs/${agent.packSlug}"`
+    lines.push(`_op_dir=${packDirExpr}`)
+    lines.push(
+      `if [ -d "$_op_dir/.git" ]; then git -C "$_op_dir" pull --ff-only -q 2>/dev/null || true; ` +
+        `else mkdir -p "$HOME/.orca-packs" && git clone --depth 1 -q ${shQuote(agent.packUrl)} "$_op_dir" 2>/dev/null || true; fi`
+    )
+  } else {
+    const localDir = packDir || agent.packUrl
+    lines.push(`_op_dir=${shQuote(localDir)}`)
+  }
 
   // 2. Copy only this agent's skills into .agents/skills (and harness skill dir if applicable).
   const extraSkillDir = harnessSkillDir(launchedHarness)
@@ -384,13 +393,12 @@ export function buildPackLaunchCommand(args: {
   )
 
   // 4. Launch harness with model & effort flags (falling back if primary binary is unavailable).
-  // Put the plugin's agy shim directory first on PATH so Antigravity routes through CLI-Proxy
-  // in Terminal mode as well as Chat UI mode.
+  // Put the plugin's agy shim directory first on PATH only when the optional agy shim is installed.
   if (
     launchedHarness === 'antigravity' ||
     agent.fallbacks.some((fb) => fb.harness === 'antigravity')
   ) {
-    lines.push('if [ -d "$HOME/.orca-packs/bin" ]; then export PATH="$HOME/.orca-packs/bin:$PATH"; fi')
+    lines.push('if [ -x "$HOME/.orca-packs/bin/agy" ]; then export PATH="$HOME/.orca-packs/bin:$PATH"; fi')
   }
   const primaryBin = tokenizeCommand(originalCommand)[0] || HARNESS_BINARIES[launchedHarness] || launchedHarness
   const primaryExec =

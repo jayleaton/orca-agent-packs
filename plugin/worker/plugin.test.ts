@@ -5,8 +5,9 @@ import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as main from './main'
 import { extractWorkspacePathFromId, matchAgentByLabel } from './main'
-import { loadPackFromDir, parseAgentMarkdown, parseBotMarkdown } from './pack-parser'
+import { loadPackFromDir, parseAgentMarkdown, parseBotMarkdown, validatePackDir } from './pack-parser'
 import { packSlugFromUrl, parsePackUrls, syncPackGitRepo } from './pack-sync'
+import { resolveStarterPackDir, scaffoldNewPack, STARTER_PACK_SLUG } from './starter-pack'
 import { buildPackLaunchCommand } from './shell-builder'
 import {
   listPendingOverrides,
@@ -1592,34 +1593,27 @@ test('collects Fleet snapshot across hosts, parses remote records & drift, forma
   }
 })
 
-test('agy shim routes to Agent Storage launcher when present, falls back to stock CLI, and updates shell PATH', () => {
+test('agy shim is a no-op without Agent Storage and installs cleanly when Agent Storage launcher exists', () => {
   const tmpHome = mkdtempSync(join(tmpdir(), 'orca-agy-shim-test-'))
   try {
     const zshrc = join(tmpHome, '.zshrc')
-    writeFileSync(zshrc, 'export PATH="$HOME/.local/bin:$PATH"\n', 'utf8')
+    const initialZshrc = 'export PATH="$HOME/.local/bin:$PATH"\n'
+    writeFileSync(zshrc, initialZshrc, 'utf8')
     const stockDir = join(tmpHome, '.local', 'bin')
     mkdirSync(stockDir, { recursive: true })
     const stockAgy = join(stockDir, 'agy')
     writeFileSync(stockAgy, '#!/usr/bin/env sh\necho "STOCK:$*"\n', { mode: 0o755 })
 
-    const res = ensureAgyShim({ home: tmpHome, platform: 'darwin', updateUserPath: true })
+    // Without Agent Storage installed, ensureAgyShim must do NOTHING (no shim file, no shell rc edits).
+    const noopRes = ensureAgyShim({ home: tmpHome, platform: 'darwin', updateUserPath: true })
     const shimPath = join(agyShimDir(tmpHome), 'agy')
-    assert.ok(existsSync(shimPath))
-    assert.ok(res.updatedProfiles.includes(zshrc))
-    const rcContent = readFileSync(zshrc, 'utf8')
-    assert.ok(rcContent.indexOf('.orca-packs/bin') > rcContent.indexOf('.local/bin'))
-    // Stock ~/.local/bin/agy must remain untouched.
-    assert.equal(readFileSync(stockAgy, 'utf8'), '#!/usr/bin/env sh\necho "STOCK:$*"\n')
+    assert.equal(noopRes.installed, false)
+    assert.equal(noopRes.writtenFiles.length, 0)
+    assert.equal(noopRes.updatedProfiles.length, 0)
+    assert.equal(existsSync(shimPath), false)
+    assert.equal(readFileSync(zshrc, 'utf8'), initialZshrc)
 
-    // Without Agent Storage launcher, shim falls back to stock ~/.local/bin/agy.
-    const fallbackOut = execFileSync(shimPath, ['hello'], {
-      env: { ...process.env, HOME: tmpHome, PATH: `${agyShimDir(tmpHome)}:/usr/bin:/bin` },
-      encoding: 'utf8'
-    }).trim()
-    assert.equal(fallbackOut, 'STOCK:hello')
-
-    // With Agent Storage launcher present, shim prefers it over stock ~/.local/bin/agy AND
-    // strips the shim dir from PATH so the launcher resolving `agy` on PATH does not recurse.
+    // Once Agent Storage launcher exists, ensureAgyShim installs the shim and updates shell PATH.
     const launcherDir = join(tmpHome, 'Library', 'Application Support', 'agent-storage', 'bin')
     mkdirSync(launcherDir, { recursive: true })
     const launcherAgy = join(launcherDir, 'agy')
@@ -1628,43 +1622,67 @@ test('agy shim routes to Agent Storage launcher when present, falls back to stoc
       '#!/usr/bin/env sh\nprintf "LAUNCHER->"\nexec agy "$@"\n',
       { mode: 0o755 }
     )
+
+    const res = ensureAgyShim({ home: tmpHome, platform: 'darwin', updateUserPath: true })
+    assert.equal(res.installed, true)
+    assert.ok(existsSync(shimPath))
+    assert.ok(res.updatedProfiles.includes(zshrc))
+    const rcContent = readFileSync(zshrc, 'utf8')
+    assert.ok(rcContent.indexOf('.orca-packs/bin') > rcContent.indexOf('.local/bin'))
+    // Stock ~/.local/bin/agy must remain untouched.
+    assert.equal(readFileSync(stockAgy, 'utf8'), '#!/usr/bin/env sh\necho "STOCK:$*"\n')
+
+    // Shim prefers Agent Storage launcher AND strips shim dir from PATH so it does not recurse.
     const launcherOut = execFileSync(shimPath, ['acp', '--flag'], {
       env: { ...process.env, HOME: tmpHome, PATH: `${agyShimDir(tmpHome)}:${stockDir}:/usr/bin:/bin` },
       encoding: 'utf8'
     }).trim()
     assert.equal(launcherOut, 'LAUNCHER->STOCK:acp --flag')
 
-    // Windows shim + PowerShell profile generation.
+    // If Agent Storage launcher is later removed, existing shim falls back gracefully to stock CLI.
+    rmSync(launcherAgy, { force: true })
+    const fallbackOut = execFileSync(shimPath, ['hello'], {
+      env: { ...process.env, HOME: tmpHome, PATH: `${agyShimDir(tmpHome)}:/usr/bin:/bin` },
+      encoding: 'utf8'
+    }).trim()
+    assert.equal(fallbackOut, 'STOCK:hello')
+
+    // Windows shim: no-op without launcher, installs agy.cmd + PowerShell profile when launcher exists.
     const winHome = join(tmpHome, 'win-home')
     mkdirSync(winHome, { recursive: true })
-    const winRes = ensureAgyShim({ home: winHome, platform: 'win32', updateUserPath: true })
+    const winNoop = ensureAgyShim({ home: winHome, platform: 'win32', env: {}, updateUserPath: true })
+    assert.equal(winNoop.installed, false)
+    assert.equal(existsSync(join(agyShimDir(winHome), 'agy.cmd')), false)
+
+    const winLauncherDir = join(winHome, 'AppData', 'Local', 'agent-storage', 'bin')
+    mkdirSync(winLauncherDir, { recursive: true })
+    writeFileSync(join(winLauncherDir, 'agy.exe'), 'fake', 'utf8')
+    const winRes = ensureAgyShim({ home: winHome, platform: 'win32', env: {}, updateUserPath: true })
+    assert.equal(winRes.installed, true)
     const winCmd = readFileSync(join(agyShimDir(winHome), 'agy.cmd'), 'utf8')
     assert.ok(winCmd.includes('%LOCALAPPDATA%\\agent-storage\\bin\\agy.exe'))
     assert.ok(winCmd.includes('%LOCALAPPDATA%\\agy\\bin\\agy.exe'))
     assert.ok(winRes.updatedProfiles.some((p) => p.endsWith('Microsoft.PowerShell_profile.ps1')))
 
-    // Shell builder prepends ~/.orca-packs/bin to PATH for antigravity terminal launches.
+    // Shell builder guards PATH prepend with `-x "$HOME/.orca-packs/bin/agy"`.
     const cmd = buildPackLaunchCommand({
       agent: {
-        slug: 'cody',
-        name: 'Cody',
+        slug: 'coder',
+        name: 'Coder',
         description: '',
         harness: 'antigravity',
-        model: 'gemini-4-neon',
-        effort: 'high',
         fallbacks: [],
         skills: [],
         mcp: {},
         args: [],
         instructions: '',
         packSlug: 'demo-pack',
-        packUrl: 'https://example.invalid/demo/pack.git',
-        sourcePath: 'agents/cody/agent.md'
+        packUrl: 'https://example.invalid/demo/pack.git'
       },
       launchedHarness: 'antigravity',
       originalCommand: 'agy --dangerously-skip-permissions'
     })
-    assert.ok(cmd.includes('export PATH="$HOME/.orca-packs/bin:$PATH"'))
+    assert.ok(cmd.includes('if [ -x "$HOME/.orca-packs/bin/agy" ]; then export PATH="$HOME/.orca-packs/bin:$PATH"; fi'))
   } finally {
     rmSync(tmpHome, { recursive: true, force: true })
   }
@@ -1780,6 +1798,233 @@ Captain for {{project}} ({{repoPath}}), up to {{maxParallelWorkers}} workers.
     const statusParsed = JSON.parse(statusOut) as { ok: boolean; matchingBots: { folder: string }[] }
     assert.equal(statusParsed.ok, true)
     assert.equal(statusParsed.matchingBots[0]?.folder, 'captain-alpha')
+    await worker.deactivate()
+  } finally {
+    process.env.HOME = prevEnv.HOME
+    process.env.USERPROFILE = prevEnv.USERPROFILE
+    rmSync(tmpHome, { recursive: true, force: true })
+  }
+})
+
+test('fresh user gets bundled starter pack, Pack Bot onboarding works, and legacy Shipwright migrates cleanly', async () => {
+  const tmpHome = mkdtempSync(join(tmpdir(), 'orca-onboarding-test-'))
+  const prevEnv = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE }
+  process.env.HOME = tmpHome
+  process.env.USERPROFILE = tmpHome
+  try {
+    // Starter pack on disk must pass validation and have zero JJ-specific hardcoding.
+    const starterDir = resolveStarterPackDir()
+    const starterVal = validatePackDir(starterDir)
+    assert.equal(starterVal.valid, true)
+    assert.ok(starterVal.agentCount >= 3)
+    assert.ok(starterVal.botCount >= 2)
+    assert.ok(starterVal.skillCount >= 3)
+
+    const host = mockHost({
+      settings: { packUrls: '' },
+      results: { 'workspace.list': { workspaces: [], truncated: false } }
+    })
+    const worker = await mountWorker(main, { host })
+
+    // Fresh user with empty packUrls gets bundled starter-pack automatically + onboarding prompt.
+    const initial = (await worker.request('packs.state', {})) as {
+      usingStarterFallback: boolean
+      packs: { slug: string; sourceKind: string; isPrimary: boolean }[]
+      agents: { slug: string; model?: string }[]
+      bots: { slug: string }[]
+      packBotOnboarding: { installed: boolean; dismissed: boolean; pending: boolean }
+    }
+    assert.equal(initial.usingStarterFallback, true)
+    assert.equal(initial.packs.length, 1)
+    assert.equal(initial.packs[0].slug, STARTER_PACK_SLUG)
+    assert.equal(initial.packs[0].sourceKind, 'starter')
+    assert.equal(initial.packs[0].isPrimary, true)
+    assert.ok(initial.bots.some((b) => b.slug === 'pack-bot'))
+    assert.ok(initial.bots.some((b) => b.slug === 'captain'))
+    assert.ok(initial.agents.every((a) => !a.model))
+    assert.equal(initial.packBotOnboarding.installed, false)
+    assert.equal(initial.packBotOnboarding.dismissed, false)
+
+    // Dismissing "Not now" persists and hides the prompt.
+    const afterDismiss = (await worker.request('packs.dismissPackBotOnboarding', {
+      dismissed: true
+    })) as { packBotOnboarding: { dismissed: boolean } }
+    assert.equal(afterDismiss.packBotOnboarding.dismissed, true)
+
+    // Coming back via "Set up Pack Bot" arms the pending intent with acceptAnyNewBot + greetOnSync.
+    const setupRes = (await worker.request('packs.startPackBotSetup', {})) as {
+      alreadyInstalled?: boolean
+      snapshot: { packBotOnboarding: { pending: boolean; dismissed: boolean } }
+    }
+    assert.equal(setupRes.alreadyInstalled, false)
+    assert.equal(setupRes.snapshot.packBotOnboarding.pending, true)
+    assert.equal(setupRes.snapshot.packBotOnboarding.dismissed, false)
+    const intents = readPendingBotIntents(tmpHome)
+    assert.equal(intents.length, 1)
+    assert.equal(intents[0].templateSlug, 'pack-bot')
+    assert.equal(intents[0].acceptAnyNewBot, true)
+    assert.equal(intents[0].greetOnSync, true)
+
+    // Simulate user confirming once in Orca's New bot dialog.
+    const newBotDir = join(tmpHome, '.orca', 'bots', 'pack-bot')
+    mkdirSync(newBotDir, { recursive: true })
+    writeFileSync(join(newBotDir, 'bot.json'), JSON.stringify({ id: 'bot-pb-1', name: 'Pack Bot', agent: 'claude' }))
+    writeFileSync(join(newBotDir, 'SOUL.md'), 'Blank\n')
+
+    const applyRes = (await worker.request('packs.applyPendingBotIntents', {})) as {
+      synced: boolean
+      snapshot: { packBotOnboarding: { installed: boolean; pending: boolean } }
+    }
+    assert.equal(applyRes.synced, true)
+    assert.equal(applyRes.snapshot.packBotOnboarding.installed, true)
+    assert.equal(applyRes.snapshot.packBotOnboarding.pending, false)
+    const soul = readFileSync(join(newBotDir, 'SOUL.md'), 'utf8')
+    assert.ok(soul.includes('Pack Bot'))
+    assert.ok(soul.includes('<!-- orca-agent-packs:bot=pack-bot pack=starter-pack -->'))
+    assert.ok(existsSync(join(newBotDir, 'skills', 'verify-work', 'SKILL.md')))
+
+    await worker.deactivate()
+
+    // Legacy Shipwright bot in ~/.orca/bots/shipwright is recognized as Pack Bot installed (never re-prompts).
+    rmSync(newBotDir, { recursive: true, force: true })
+    const legacyDir = join(tmpHome, '.orca', 'bots', 'shipwright')
+    mkdirSync(legacyDir, { recursive: true })
+    writeFileSync(join(legacyDir, 'bot.json'), JSON.stringify({ id: 'bot-sw-1', name: 'Bot Bot', agent: 'claude' }))
+    writeFileSync(join(legacyDir, 'SOUL.md'), 'You are Shipwright.\n<!-- orca-agent-packs:bot=shipwright pack=old -->\n')
+
+    const worker2 = await mountWorker(main, { host })
+    const state2 = (await worker2.request('packs.state', {})) as {
+      packBotOnboarding: { installed: boolean; installedBot?: { folder: string } }
+    }
+    assert.equal(state2.packBotOnboarding.installed, true)
+    assert.equal(state2.packBotOnboarding.installedBot?.folder, 'shipwright')
+    await worker2.deactivate()
+  } finally {
+    process.env.HOME = prevEnv.HOME
+    process.env.USERPROFILE = prevEnv.USERPROFILE
+    rmSync(tmpHome, { recursive: true, force: true })
+  }
+})
+
+test('validates packs on add, supports local folders and scaffolding, and resolves collisions deterministically by primary pack', async () => {
+  const tmpHome = mkdtempSync(join(tmpdir(), 'orca-multipack-test-'))
+  const prevEnv = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE }
+  process.env.HOME = tmpHome
+  process.env.USERPROFILE = tmpHome
+  try {
+    // Invalid empty folder must fail validation with clear error.
+    const emptyDir = join(tmpHome, 'not-a-pack')
+    mkdirSync(emptyDir, { recursive: true })
+    const badVal = validatePackDir(emptyDir)
+    assert.equal(badVal.valid, false)
+    assert.ok(badVal.errors[0].includes('Not a valid agent pack'))
+
+    // Invalid agent.md missing harness must fail validation.
+    const brokenAgentDir = join(tmpHome, 'broken-pack')
+    mkdirSync(join(brokenAgentDir, 'agents', 'bad'), { recursive: true })
+    writeFileSync(join(brokenAgentDir, 'agents', 'bad', 'agent.md'), '---\nname: Bad\n---\nNo harness.\n')
+    const badAgentVal = validatePackDir(brokenAgentDir)
+    assert.equal(badAgentVal.valid, false)
+    assert.ok(badAgentVal.errors.some((e) => e.includes('missing required frontmatter key "harness"')))
+
+    const host = mockHost({
+      settings: { packUrls: '' },
+      results: { 'workspace.list': { workspaces: [], truncated: false } }
+    })
+    const worker = await mountWorker(main, { host })
+
+    // Adding an invalid local folder via RPC rejects cleanly and does not pollute packUrls.
+    let addErr = ''
+    try {
+      await worker.request('packs.addPackUrl', { url: emptyDir })
+    } catch (e) {
+      addErr = e instanceof Error ? e.message : String(e)
+    }
+    assert.ok(addErr.includes('Invalid agent pack'))
+
+    // Scaffold a brand-new local pack via packs.createPack (set as primary alongside starter-pack).
+    const customDir = join(tmpHome, 'my-custom-pack')
+    const created = (await worker.request('packs.createPack', {
+      name: 'My Custom Pack',
+      targetDir: customDir,
+      initGit: true,
+      setPrimary: true
+    })) as {
+      dir: string
+      slug: string
+      gitInitialized: boolean
+      snapshot: {
+        packs: { slug: string; url: string; sourceKind: string; isPrimary: boolean; priority: number }[]
+        agents: { slug: string; packSlug: string; overriddenPacks?: string[] }[]
+        agentCollisions: { slug: string; winnerPack: string; shadowedPacks: string[] }[]
+      }
+    }
+    assert.equal(created.dir, customDir)
+    assert.equal(created.gitInitialized, true)
+    assert.equal(created.snapshot.packs.length, 2)
+    assert.equal(created.snapshot.packs[0].slug, 'my-custom-pack')
+    assert.equal(created.snapshot.packs[0].sourceKind, 'local')
+    assert.equal(created.snapshot.packs[0].isPrimary, true)
+    assert.equal(created.snapshot.packs[1].slug, STARTER_PACK_SLUG)
+    assert.equal(created.snapshot.packs[1].isPrimary, false)
+
+    // Primary pack wins deterministic collision for `coder`.
+    const coderAgent = created.snapshot.agents.find((a) => a.slug === 'coder')
+    assert.equal(coderAgent?.packSlug, 'my-custom-pack')
+    assert.deepEqual(coderAgent?.overriddenPacks, [STARTER_PACK_SLUG])
+    assert.ok(created.snapshot.agentCollisions.some((c) => c.slug === 'coder' && c.winnerPack === 'my-custom-pack'))
+
+    // Promoting starter-pack to primary flips the winner deterministically.
+    const flipped = (await worker.request('packs.setPrimaryPack', {
+      url: 'builtin:starter-pack'
+    })) as {
+      packs: { slug: string; isPrimary: boolean }[]
+      agents: { slug: string; packSlug: string; overriddenPacks?: string[] }[]
+    }
+    assert.equal(flipped.packs[0].slug, STARTER_PACK_SLUG)
+    assert.equal(flipped.packs[0].isPrimary, true)
+    const flippedCoder = flipped.agents.find((a) => a.slug === 'coder')
+    assert.equal(flippedCoder?.packSlug, STARTER_PACK_SLUG)
+    assert.deepEqual(flippedCoder?.overriddenPacks, ['my-custom-pack'])
+
+    // Editing an agent in a local folder pack writes directly to disk & commits.
+    const saved = (await worker.request('packs.saveAgent', {
+      packSlug: 'my-custom-pack',
+      originalSlug: 'coder',
+      slug: 'coder',
+      name: 'Custom Coder',
+      description: 'Edited locally',
+      harness: 'claude',
+      skills: ['verify-work'],
+      mcp: {},
+      instructions: 'Custom local instructions.'
+    })) as { pushed: boolean }
+    assert.equal(saved.pushed, true)
+    const editedDisk = readFileSync(join(customDir, 'agents', 'coder', 'agent.md'), 'utf8')
+    assert.ok(editedDisk.includes('Custom local instructions.'))
+
+    // Direct scaffoldNewPack refuses non-empty folder.
+    let scaffoldErr = ''
+    try {
+      await scaffoldNewPack({ name: 'Dup', targetDir: customDir, home: tmpHome })
+    } catch (e) {
+      scaffoldErr = e instanceof Error ? e.message : String(e)
+    }
+    assert.ok(scaffoldErr.includes('not empty'))
+
+    // Removing both packs leaves 0 packs; restoreStarterPack restores starter-pack.
+    await worker.request('packs.removePackUrl', { url: customDir })
+    const afterRemoveAll = (await worker.request('packs.removePackUrl', {
+      url: 'builtin:starter-pack'
+    })) as { packs: unknown[] }
+    assert.equal(afterRemoveAll.packs.length, 0)
+
+    const restored = (await worker.request('packs.restoreStarterPack', {})) as {
+      packs: { slug: string }[]
+    }
+    assert.equal(restored.packs.length, 1)
+    assert.equal(restored.packs[0].slug, STARTER_PACK_SLUG)
+
     await worker.deactivate()
   } finally {
     process.env.HOME = prevEnv.HOME

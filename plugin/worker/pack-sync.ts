@@ -1,13 +1,22 @@
 import { execFile } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { slugify } from './pack-parser'
+import {
+  isStarterPackUrl,
+  resolveStarterPackDir,
+  STARTER_PACK_SLUG,
+  STARTER_PACK_URL
+} from './starter-pack'
 
 const execFileAsync = promisify(execFile)
 
 export const PACKS_ROOT_NAME = '.orca-packs'
+
+export type PackSourceKind = 'starter' | 'local' | 'git'
 
 export function parsePackUrls(raw: unknown): string[] {
   if (typeof raw !== 'string') return []
@@ -24,7 +33,78 @@ export function parsePackUrls(raw: unknown): string[] {
   return urls
 }
 
-export function packSlugFromUrl(url: string): string {
+export function expandLocalPackPath(raw: string, home = homedir()): string {
+  const trimmed = raw.trim()
+  if (trimmed.startsWith('file://')) {
+    try {
+      return fileURLToPath(trimmed)
+    } catch {
+      return trimmed.slice('file://'.length)
+    }
+  }
+  if (trimmed === '~') return home
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return join(home, trimmed.slice(2))
+  }
+  return resolve(trimmed)
+}
+
+export function isBareGitRepoDir(dir: string): boolean {
+  return (
+    existsSync(join(dir, 'HEAD')) &&
+    existsSync(join(dir, 'objects')) &&
+    !existsSync(join(dir, '.git'))
+  )
+}
+
+export function looksLikeRemoteGitUrl(raw: string): boolean {
+  const trimmed = raw.trim()
+  if (/^(?:https?:\/\/|ssh:\/\/|git:\/\/|git@|[^@\s]+@[^:\s]+:)/i.test(trimmed)) return true
+  // GitHub owner/repo shorthand (avoid matching local paths like ./foo or C:\foo or /foo)
+  if (
+    /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(trimmed) &&
+    !trimmed.startsWith('.') &&
+    !trimmed.startsWith('~')
+  ) {
+    return true
+  }
+  return false
+}
+
+export function detectPackSourceKind(raw: string, home = homedir()): PackSourceKind {
+  const trimmed = raw.trim()
+  if (isStarterPackUrl(trimmed)) return 'starter'
+  if (looksLikeRemoteGitUrl(trimmed)) return 'git'
+  const looksLocal =
+    trimmed.startsWith('file://') ||
+    trimmed.startsWith('~') ||
+    trimmed.startsWith('/') ||
+    trimmed.startsWith('./') ||
+    trimmed.startsWith('../') ||
+    trimmed.startsWith('.\\') ||
+    trimmed.startsWith('..\\') ||
+    /^[A-Za-z]:[\\/]/.test(trimmed) ||
+    isAbsolute(trimmed)
+  if (looksLocal) {
+    const expanded = expandLocalPackPath(trimmed, home)
+    if (trimmed.toLowerCase().endsWith('.git') || isBareGitRepoDir(expanded)) {
+      return 'git'
+    }
+    return 'local'
+  }
+  return 'git'
+}
+
+export function packSlugFromUrl(url: string, home = homedir()): string {
+  if (isStarterPackUrl(url)) return STARTER_PACK_SLUG
+  const kind = detectPackSourceKind(url, home)
+  if (kind === 'local') {
+    const expanded = expandLocalPackPath(url, home).replace(/[\\/]+$/, '')
+    const parts = expanded.split(/[\\/]/).filter(Boolean)
+    const leaf = parts[parts.length - 1]
+    const slug = slugify(leaf || 'local-pack')
+    return slug || 'local-pack'
+  }
   const cleaned = url.trim().replace(/\/+$/, '').replace(/\.git$/i, '')
   const sshMatch = /^[^@]+@([^:]+):(.+)$/.exec(cleaned)
   if (sshMatch) {
@@ -44,9 +124,13 @@ export function packSlugFromUrl(url: string): string {
   return slugify(parts.slice(-2).join('-')) || 'pack'
 }
 
-export function normalizePackGitUrl(url: string): string {
+export function normalizePackGitUrl(url: string, home = homedir()): string {
   const trimmed = url.trim()
-  if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(trimmed)) {
+  if (isStarterPackUrl(trimmed)) return STARTER_PACK_URL
+  if (detectPackSourceKind(trimmed, home) === 'local') {
+    return expandLocalPackPath(trimmed, home)
+  }
+  if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(trimmed) && !trimmed.startsWith('.') && !trimmed.startsWith('~')) {
     return `https://github.com/${trimmed}.git`
   }
   return trimmed
@@ -158,9 +242,47 @@ export interface SyncPackRepoResult {
   slug: string
   url: string
   dir: string
+  sourceKind?: PackSourceKind
   commitSha?: string
   commitSubject?: string
   recoveryNote?: string
+}
+
+export async function syncPackSource(
+  rawSource: string,
+  options: { home?: string; timeoutMs?: number; starterDir?: string } = {}
+): Promise<SyncPackRepoResult> {
+  const home = options.home ?? homedir()
+  const kind = detectPackSourceKind(rawSource, home)
+  if (kind === 'starter') {
+    const dir = options.starterDir ?? resolveStarterPackDir()
+    if (!existsSync(dir)) {
+      throw new Error(`Bundled starter pack directory not found at ${dir}`)
+    }
+    return {
+      slug: STARTER_PACK_SLUG,
+      url: STARTER_PACK_URL,
+      dir,
+      sourceKind: 'starter'
+    }
+  }
+  if (kind === 'local') {
+    const dir = expandLocalPackPath(rawSource, home)
+    if (!existsSync(dir) || !statSync(dir).isDirectory()) {
+      throw new Error(`Local pack folder does not exist: ${dir}`)
+    }
+    const slug = packSlugFromUrl(dir, home)
+    const head = await readPackHeadInfo(dir, options.timeoutMs ?? 10_000)
+    return {
+      slug,
+      url: dir,
+      dir,
+      sourceKind: 'local',
+      ...head
+    }
+  }
+  const res = await syncPackGitRepo(rawSource, options)
+  return { ...res, sourceKind: 'git' }
 }
 
 export async function syncPackGitRepo(

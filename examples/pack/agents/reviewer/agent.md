@@ -1,9 +1,9 @@
 ---
 name: "Reviewer"
 description: "Read-only code reviewer focused on correctness and regressions"
-harness: antigravity
-model: "gemini-4-neon"
-effort: high
+harness: claude
+fallbacks:
+  - harness: codex
 skills:
   - code-review
 ---

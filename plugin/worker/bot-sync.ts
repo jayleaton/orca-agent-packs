@@ -21,6 +21,26 @@ export function orcaBotsRoot(home = homedir()): string {
   return join(home, '.orca', 'bots')
 }
 
+export function orcaBotsRoots(home = homedir()): string[] {
+  const roots = new Set<string>([join(home, '.orca', 'bots')])
+  if (home === homedir()) {
+    const envUserData = process.env.ORCA_USER_DATA || process.env.ORCA_USER_DATA_PATH
+    if (envUserData?.trim()) {
+      roots.add(join(envUserData.trim(), 'bots'))
+    }
+  }
+  if (process.platform === 'darwin') {
+    roots.add(join(home, 'Library', 'Application Support', 'orca', 'bots'))
+    roots.add(join(home, 'Library', 'Application Support', 'Orca', 'bots'))
+  } else if (process.platform === 'win32') {
+    const appData = home === homedir() && process.env.APPDATA ? process.env.APPDATA : join(home, 'AppData', 'Roaming')
+    roots.add(join(appData, 'orca', 'bots'))
+  } else {
+    roots.add(join(home, '.config', 'orca', 'bots'))
+  }
+  return [...roots]
+}
+
 export interface ParsedSoulSyncTag {
   botSlug?: string
   packSlug?: string
@@ -42,42 +62,45 @@ export function parseSoulSyncTag(soulText: string): ParsedSoulSyncTag {
 }
 
 export function listInstalledOrcaBots(home = homedir()): InstalledOrcaBotSummary[] {
-  const root = orcaBotsRoot(home)
-  if (!existsSync(root)) return []
   const bots: InstalledOrcaBotSummary[] = []
-  for (const entry of readdirSync(root, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue
-    const folderPath = join(root, entry.name)
-    const botJsonPath = join(folderPath, 'bot.json')
-    if (!existsSync(botJsonPath)) continue
-    try {
-      const parsed = JSON.parse(readFileSync(botJsonPath, 'utf8')) as {
-        id?: string
-        name?: string
-        agent?: string
+  const seenIds = new Set<string>()
+  for (const root of orcaBotsRoots(home)) {
+    if (!existsSync(root)) continue
+    for (const entry of readdirSync(root, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue
+      const folderPath = join(root, entry.name)
+      const botJsonPath = join(folderPath, 'bot.json')
+      if (!existsSync(botJsonPath)) continue
+      try {
+        const parsed = JSON.parse(readFileSync(botJsonPath, 'utf8')) as {
+          id?: string
+          name?: string
+          agent?: string
+        }
+        if (!parsed.id || !parsed.name || seenIds.has(parsed.id)) continue
+        seenIds.add(parsed.id)
+        const soulPath = join(folderPath, 'SOUL.md')
+        const soulText = existsSync(soulPath) ? readFileSync(soulPath, 'utf8').trim() : ''
+        const tag = parseSoulSyncTag(soulText)
+        const firstLine =
+          soulText
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .find((l) => l.length > 0 && !l.startsWith('#') && !l.startsWith('<!--')) ?? ''
+        bots.push({
+          id: parsed.id,
+          name: parsed.name,
+          folder: entry.name,
+          folderPath,
+          agent: parsed.agent || 'claude',
+          soulPreview: firstLine.length > 140 ? `${firstLine.slice(0, 137)}...` : firstLine,
+          ...(tag.botSlug ? { syncedBotSlug: tag.botSlug } : {}),
+          ...(tag.packSlug ? { syncedPackSlug: tag.packSlug } : {}),
+          ...(tag.project ? { syncedProject: tag.project } : {})
+        })
+      } catch {
+        // Skip malformed bot folder.
       }
-      if (!parsed.id || !parsed.name) continue
-      const soulPath = join(folderPath, 'SOUL.md')
-      const soulText = existsSync(soulPath) ? readFileSync(soulPath, 'utf8').trim() : ''
-      const tag = parseSoulSyncTag(soulText)
-      const firstLine =
-        soulText
-          .split(/\r?\n/)
-          .map((l) => l.trim())
-          .find((l) => l.length > 0 && !l.startsWith('#') && !l.startsWith('<!--')) ?? ''
-      bots.push({
-        id: parsed.id,
-        name: parsed.name,
-        folder: entry.name,
-        folderPath,
-        agent: parsed.agent || 'claude',
-        soulPreview: firstLine.length > 140 ? `${firstLine.slice(0, 137)}...` : firstLine,
-        ...(tag.botSlug ? { syncedBotSlug: tag.botSlug } : {}),
-        ...(tag.packSlug ? { syncedPackSlug: tag.packSlug } : {}),
-        ...(tag.project ? { syncedProject: tag.project } : {})
-      })
-    } catch {
-      // Skip malformed bot folder.
     }
   }
   return bots.sort((a, b) => a.name.localeCompare(b.name))
@@ -488,11 +511,29 @@ export function suggestedProjectBotName(bot: PackBot, projectName?: string): str
   return `${bot.name} (${cleanProject})`
 }
 
+export const PACK_BOT_SLUG = 'pack-bot'
+const PACK_BOT_ALIASES = new Set(['pack-bot', 'shipwright'])
+
+export function findInstalledPackBot(
+  installed: readonly InstalledOrcaBotSummary[]
+): InstalledOrcaBotSummary | null {
+  return (
+    installed.find((b) => b.syncedBotSlug && PACK_BOT_ALIASES.has(b.syncedBotSlug.toLowerCase())) ??
+    installed.find((b) => PACK_BOT_ALIASES.has(slugify(b.folder))) ??
+    installed.find((b) => PACK_BOT_ALIASES.has(slugify(b.name))) ??
+    null
+  )
+}
+
 export function findMatchingInstalledBot(
   installed: readonly InstalledOrcaBotSummary[],
   bot: PackBot,
   projectName?: string
 ): InstalledOrcaBotSummary | null {
+  if (bot.slug === PACK_BOT_SLUG && !projectName?.trim()) {
+    const existingPackBot = findInstalledPackBot(installed)
+    if (existingPackBot) return existingPackBot
+  }
   const wantedName = suggestedProjectBotName(bot, projectName).toLowerCase()
   const wantedSlug = slugify(wantedName)
   const cleanProjectLower = projectName?.trim().toLowerCase()

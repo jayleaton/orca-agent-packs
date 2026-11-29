@@ -15,6 +15,44 @@ export function agyShimDir(home = homedir()): string {
   return join(home, '.orca-packs', 'bin')
 }
 
+export function findAgentStorageLauncher(opts?: {
+  home?: string
+  platform?: NodeJS.Platform
+  env?: NodeJS.ProcessEnv
+}): string | null {
+  const home = opts?.home ?? homedir()
+  const platform = opts?.platform ?? process.platform
+  const env = opts?.env ?? process.env
+  const candidates: string[] = []
+  if (platform === 'win32') {
+    if (env.LOCALAPPDATA) {
+      candidates.push(join(env.LOCALAPPDATA, 'agent-storage', 'bin', 'agy.exe'))
+    }
+    candidates.push(join(home, 'AppData', 'Local', 'agent-storage', 'bin', 'agy.exe'))
+  } else {
+    candidates.push(
+      join(home, 'Library', 'Application Support', 'agent-storage', 'bin', 'agy'),
+      join(home, '.local', 'share', 'agent-storage', 'bin', 'agy')
+    )
+  }
+  for (const candidate of candidates) {
+    if (candidate && existsSync(candidate)) {
+      return candidate
+    }
+  }
+  return null
+}
+
+export function hasAgyShimInstalled(opts?: {
+  home?: string
+  platform?: NodeJS.Platform
+}): boolean {
+  const home = opts?.home ?? homedir()
+  const platform = opts?.platform ?? process.platform
+  const binDir = agyShimDir(home)
+  return existsSync(join(binDir, platform === 'win32' ? 'agy.cmd' : 'agy'))
+}
+
 export function buildPosixAgyShimScript(): string {
   return [
     '#!/usr/bin/env sh',
@@ -207,6 +245,8 @@ export async function prependWindowsUserPathAsync(binDir: string): Promise<boole
 
 export interface EnsureAgyShimResult {
   binDir: string
+  installed: boolean
+  launcherPath?: string
   writtenFiles: string[]
   updatedProfiles: string[]
   updatedWindowsUserPath: boolean
@@ -215,12 +255,25 @@ export interface EnsureAgyShimResult {
 export function ensureAgyShim(opts?: {
   home?: string
   platform?: NodeJS.Platform
+  env?: NodeJS.ProcessEnv
   updateUserPath?: boolean
 }): EnsureAgyShimResult {
   const home = opts?.home ?? homedir()
   const platform = opts?.platform ?? process.platform
   const updateUserPath = opts?.updateUserPath ?? true
   const binDir = agyShimDir(home)
+
+  const launcherPath = findAgentStorageLauncher({ home, platform, env: opts?.env })
+  if (!launcherPath) {
+    return {
+      binDir,
+      installed: false,
+      writtenFiles: [],
+      updatedProfiles: [],
+      updatedWindowsUserPath: false
+    }
+  }
+
   mkdirSync(binDir, { recursive: true })
 
   const writtenFiles: string[] = []
@@ -263,5 +316,12 @@ export function ensureAgyShim(opts?: {
     }
   }
 
-  return { binDir, writtenFiles, updatedProfiles, updatedWindowsUserPath }
+  return {
+    binDir,
+    installed: true,
+    launcherPath,
+    writtenFiles,
+    updatedProfiles,
+    updatedWindowsUserPath
+  }
 }

@@ -1,0 +1,7 @@
+{
+  "name": "Starter Pack",
+  "version": "1.0.0",
+  "updatePolicy": "notify",
+  "pinnedAgents": [],
+  "pinnedBots": []
+}

@@ -1267,7 +1267,7 @@ export async function openFleetWorkerThread(args: {
     }
   }
 
-  // 3. Fallback: `orca worktree activate` (works for local and `--environment desktop-pc`).
+  // 3. Fallback: `orca worktree activate` (works for local and optional paired environments).
   const selector = targetWorkspaceId
     ? targetWorkspaceId.startsWith('folder:')
       ? targetWorkspaceId
