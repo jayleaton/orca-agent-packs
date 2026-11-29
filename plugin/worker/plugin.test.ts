@@ -41,6 +41,12 @@ import {
   observeClaudeSessionApiParams,
   recordWorkspaceEntry
 } from './workspace-records'
+import { agyShimDir, ensureAgyShim } from './agy-shim'
+import {
+  ensureBotCli,
+  readBotIntentResults,
+  readPendingBotIntents
+} from './bot-intent'
 import {
   collectFleetSnapshot,
   formatFleetStatusBar,
@@ -1583,5 +1589,196 @@ test('collects Fleet snapshot across hosts, parses remote records & drift, forma
     assert.ok(cliCalls.some((c) => c[0] === 'orchestration' && c[1] === 'gate-resolve' && c[3] === 'gate_1'))
   } finally {
     rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('agy shim routes to Agent Storage launcher when present, falls back to stock CLI, and updates shell PATH', () => {
+  const tmpHome = mkdtempSync(join(tmpdir(), 'orca-agy-shim-test-'))
+  try {
+    const zshrc = join(tmpHome, '.zshrc')
+    writeFileSync(zshrc, 'export PATH="$HOME/.local/bin:$PATH"\n', 'utf8')
+    const stockDir = join(tmpHome, '.local', 'bin')
+    mkdirSync(stockDir, { recursive: true })
+    const stockAgy = join(stockDir, 'agy')
+    writeFileSync(stockAgy, '#!/usr/bin/env sh\necho "STOCK:$*"\n', { mode: 0o755 })
+
+    const res = ensureAgyShim({ home: tmpHome, platform: 'darwin', updateUserPath: true })
+    const shimPath = join(agyShimDir(tmpHome), 'agy')
+    assert.ok(existsSync(shimPath))
+    assert.ok(res.updatedProfiles.includes(zshrc))
+    const rcContent = readFileSync(zshrc, 'utf8')
+    assert.ok(rcContent.indexOf('.orca-packs/bin') > rcContent.indexOf('.local/bin'))
+    // Stock ~/.local/bin/agy must remain untouched.
+    assert.equal(readFileSync(stockAgy, 'utf8'), '#!/usr/bin/env sh\necho "STOCK:$*"\n')
+
+    // Without Agent Storage launcher, shim falls back to stock ~/.local/bin/agy.
+    const fallbackOut = execFileSync(shimPath, ['hello'], {
+      env: { ...process.env, HOME: tmpHome, PATH: `${agyShimDir(tmpHome)}:/usr/bin:/bin` },
+      encoding: 'utf8'
+    }).trim()
+    assert.equal(fallbackOut, 'STOCK:hello')
+
+    // With Agent Storage launcher present, shim prefers it over stock ~/.local/bin/agy.
+    const launcherDir = join(tmpHome, 'Library', 'Application Support', 'agent-storage', 'bin')
+    mkdirSync(launcherDir, { recursive: true })
+    const launcherAgy = join(launcherDir, 'agy')
+    writeFileSync(launcherAgy, '#!/usr/bin/env sh\necho "LAUNCHER:$*"\n', { mode: 0o755 })
+    const launcherOut = execFileSync(shimPath, ['acp', '--flag'], {
+      env: { ...process.env, HOME: tmpHome, PATH: `${agyShimDir(tmpHome)}:/usr/bin:/bin` },
+      encoding: 'utf8'
+    }).trim()
+    assert.equal(launcherOut, 'LAUNCHER:acp --flag')
+
+    // Windows shim + PowerShell profile generation.
+    const winHome = join(tmpHome, 'win-home')
+    mkdirSync(winHome, { recursive: true })
+    const winRes = ensureAgyShim({ home: winHome, platform: 'win32', updateUserPath: true })
+    const winCmd = readFileSync(join(agyShimDir(winHome), 'agy.cmd'), 'utf8')
+    assert.ok(winCmd.includes('%LOCALAPPDATA%\\agent-storage\\bin\\agy.exe'))
+    assert.ok(winCmd.includes('%LOCALAPPDATA%\\agy\\bin\\agy.exe'))
+    assert.ok(winRes.updatedProfiles.some((p) => p.endsWith('Microsoft.PowerShell_profile.ps1')))
+
+    // Shell builder prepends ~/.orca-packs/bin to PATH for antigravity terminal launches.
+    const cmd = buildPackLaunchCommand({
+      agent: {
+        slug: 'cody',
+        name: 'Cody',
+        description: '',
+        harness: 'antigravity',
+        model: 'gemini-4-neon',
+        effort: 'high',
+        fallbacks: [],
+        skills: [],
+        mcp: {},
+        args: [],
+        instructions: '',
+        packSlug: 'demo-pack',
+        packUrl: 'https://example.invalid/demo/pack.git',
+        sourcePath: 'agents/cody/agent.md'
+      },
+      launchedHarness: 'antigravity',
+      originalCommand: 'agy --dangerously-skip-permissions'
+    })
+    assert.ok(cmd.includes('export PATH="$HOME/.orca-packs/bin:$PATH"'))
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true })
+  }
+})
+
+test('orca-pack-bot CLI registers pending bot intent and worker applies template via shared wizard path', async () => {
+  const tmpHome = mkdtempSync(join(tmpdir(), 'orca-bot-intent-test-'))
+  const prevEnv = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE }
+  process.env.HOME = tmpHome
+  process.env.USERPROFILE = tmpHome
+  try {
+    const packUrl = 'https://example.invalid/demo/pack.git'
+    const packSlug = packSlugFromUrl(packUrl)
+    const packDir = join(tmpHome, '.orca-packs', packSlug)
+    mkdirSync(join(packDir, '.git'), { recursive: true })
+    mkdirSync(join(packDir, 'bots', 'captain'), { recursive: true })
+    mkdirSync(join(packDir, 'agents', 'cody'), { recursive: true })
+    mkdirSync(join(packDir, 'skills', 'github-git'), { recursive: true })
+    writeFileSync(join(packDir, 'skills', 'github-git', 'SKILL.md'), '---\nname: github-git\n---\nGit skill.\n')
+    writeFileSync(
+      join(packDir, 'agents', 'cody', 'agent.md'),
+      '---\nname: Cody\nharness: antigravity\nmodel: gemini-4-neon\neffort: high\n---\nWork fast.\n'
+    )
+    writeFileSync(
+      join(packDir, 'bots', 'captain', 'bot.md'),
+      `---
+name: Captain
+description: Project Captain
+harness: claude
+model: claude-opus-5-5
+effort: medium
+maxParallelWorkers: 12
+skills:
+  - github-git
+---
+
+Captain for {{project}} ({{repoPath}}), up to {{maxParallelWorkers}} workers.
+
+{{agentRoster}}
+`
+    )
+    writeFileSync(join(packDir, '.orca-pack.json'), JSON.stringify({ updatePolicy: 'notify', pinnedAgents: [], pinnedBots: [], botProjectLinks: {} }, null, 2))
+
+    const cliInfo = ensureBotCli({ home: tmpHome, platform: process.platform })
+    const cliBin = join(cliInfo.binDir, 'orca-pack-bot')
+    assert.ok(existsSync(cliBin))
+
+    // Shipwright registers pending intent via CLI before offering bot creation.
+    const regOut = execFileSync(
+      process.execPath,
+      [
+        cliBin,
+        'register',
+        '--bot-name',
+        'Captain (alpha)',
+        '--template',
+        'captain',
+        '--project',
+        'alpha',
+        '--repo-path',
+        '/tmp/alpha',
+        '--host',
+        'Studio-01'
+      ],
+      { env: { ...process.env, HOME: tmpHome, ORCA_PACKS_HOME: tmpHome }, encoding: 'utf8' }
+    )
+    const regParsed = JSON.parse(regOut) as { ok: boolean; intent: { id: string; botName: string } }
+    assert.equal(regParsed.ok, true)
+    assert.equal(readPendingBotIntents(tmpHome).length, 1)
+
+    const host = mockHost({
+      settings: { packUrls: packUrl },
+      results: { 'workspace.list': { workspaces: [], truncated: false } }
+    })
+    const worker = await mountWorker(main, { host })
+
+    // Simulate JJ clicking "Create bot" in Orca: ~/.orca/bots/captain-alpha/bot.json appears.
+    const newBotDir = join(tmpHome, '.orca', 'bots', 'captain-alpha')
+    mkdirSync(newBotDir, { recursive: true })
+    writeFileSync(
+      join(newBotDir, 'bot.json'),
+      JSON.stringify({ id: 'bot-alpha-1', name: 'Captain (alpha)', agent: 'claude' })
+    )
+    writeFileSync(join(newBotDir, 'SOUL.md'), 'Initial placeholder soul\n')
+
+    // Trigger shared intent handler (same path polled by watcher & used by wizard).
+    const applyRes = (await worker.request('packs.applyPendingBotIntents', {})) as { synced: boolean }
+    assert.equal(applyRes.synced, true)
+
+    // Verify template was applied cleanly.
+    const soul = readFileSync(join(newBotDir, 'SOUL.md'), 'utf8')
+    assert.ok(soul.includes('Captain for alpha (/tmp/alpha), up to 12 workers.'))
+    assert.ok(soul.includes('`cody` (**Cody**)'))
+    assert.ok(soul.includes(`<!-- orca-agent-packs:bot=captain pack=${packSlug} project=alpha -->`))
+    assert.ok(existsSync(join(newBotDir, 'skills', 'github-git', 'SKILL.md')))
+    assert.ok(existsSync(join(newBotDir, '.claude', 'skills', 'github-git', 'SKILL.md')))
+    const claudeCfg = JSON.parse(readFileSync(join(newBotDir, '.claude', 'settings.local.json'), 'utf8'))
+    assert.equal(claudeCfg.model, 'claude-opus-5-5')
+    assert.equal(claudeCfg.effortLevel, 'medium')
+
+    // Intent consumed and receipt written.
+    assert.equal(readPendingBotIntents(tmpHome).length, 0)
+    const results = readBotIntentResults(tmpHome)
+    assert.equal(results[0]?.botFolder, 'captain-alpha')
+    assert.equal(results[0]?.projectName, 'alpha')
+
+    // Status CLI reports the newly linked bot.
+    const statusOut = execFileSync(
+      process.execPath,
+      [cliBin, 'status', '--project', 'alpha'],
+      { env: { ...process.env, HOME: tmpHome, ORCA_PACKS_HOME: tmpHome }, encoding: 'utf8' }
+    )
+    const statusParsed = JSON.parse(statusOut) as { ok: boolean; matchingBots: { folder: string }[] }
+    assert.equal(statusParsed.ok, true)
+    assert.equal(statusParsed.matchingBots[0]?.folder, 'captain-alpha')
+    await worker.deactivate()
+  } finally {
+    process.env.HOME = prevEnv.HOME
+    process.env.USERPROFILE = prevEnv.USERPROFILE
+    rmSync(tmpHome, { recursive: true, force: true })
   }
 })
