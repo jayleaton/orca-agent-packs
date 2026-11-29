@@ -2094,6 +2094,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       void runOrcaCli([
         'orchestration',
         'send',
+        '--from',
+        'plugin:local.agent-packs',
         '--to',
         `bot:${targetBot}`,
         '--type',
