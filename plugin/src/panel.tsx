@@ -1936,13 +1936,23 @@ function FleetTab({
                                 w.actualSource === 'configured'
                                   ? `${modelBase} (configured)`
                                   : modelBase
-                              const elapsed = formatElapsed(w.startedAt, w.settledAt)
-                              const warningPart = w.mismatchWarning ? ` · ${w.mismatchWarning}` : ''
-                              const desc = `${w.worktreeName} · ${w.host} · ${elapsed} · ${modelPart}${warningPart}${w.note ? ` · ${w.note}` : ''}`
+                              const elapsed =
+                                w.settledAt || (w.state !== 'failed' && w.state !== 'done')
+                                  ? formatElapsed(w.startedAt, w.settledAt)
+                                  : ''
+                              const descParts = [
+                                ...(w.mismatchWarning ? [`⚠ ${w.mismatchWarning}`] : []),
+                                w.worktreeName,
+                                w.host,
+                                ...(elapsed ? [elapsed] : []),
+                                modelPart,
+                                ...(w.note ? [w.note] : [])
+                              ]
+                              const desc = descParts.join(' · ')
                               return (
                                 <ListItem
                                   key={w.id}
-                                  title={`${w.agentName} (${w.state})`}
+                                  title={`${w.agentName} (${w.state})${w.mismatchWarning ? ' · ⚠ mismatch' : ''}`}
                                   description={desc}
                                   icon={
                                     w.state === 'failed'

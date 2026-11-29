@@ -1805,15 +1805,17 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
     }
 
-    // Preserve previous project scope if user triggers sync while focused on the bot's own chat.
-    let effectiveProject = proj.projectName
-      ? { name: proj.projectName, path: proj.repoPath }
-      : undefined
-    if (!effectiveProject && target.syncedProject) {
-      const resolvedPrev = await resolveProjectContext(target.syncedProject)
+    // Preserve an existing bot's synced project unless the caller explicitly specifies a new projectName.
+    const preferredProjectName = req.projectName?.trim() || target.syncedProject || proj.projectName
+    let effectiveProject: { name: string; path?: string } | undefined
+    if (preferredProjectName) {
+      const resolvedPref =
+        preferredProjectName === proj.projectName
+          ? proj
+          : await resolveProjectContext(preferredProjectName)
       effectiveProject = {
-        name: target.syncedProject,
-        ...(resolvedPrev.repoPath ? { path: resolvedPrev.repoPath } : {})
+        name: preferredProjectName,
+        ...(resolvedPref.repoPath ? { path: resolvedPref.repoPath } : {})
       }
     }
 
@@ -1982,13 +1984,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const res = await handleSyncOrCreateBot(req)
     if (res.synced && res.botFolder) {
       const bot = botsBySlug.get(slugify(req.slug))
-      const proj = await resolveProjectContext(req.projectName)
-      if (bot && proj.projectName) {
+      const folderName = basename(res.botFolder)
+      const installedAfter = listInstalledOrcaBots().find((b) => b.folder === folderName)
+      const linkedProjName = req.projectName?.trim() || installedAfter?.syncedProject
+      const proj = await resolveProjectContext(linkedProjName)
+      if (bot && (linkedProjName || proj.projectName)) {
         await recordBotProjectLinkInPack({
           packSlug: bot.packSlug,
-          botFolder: basename(res.botFolder),
+          botFolder: folderName,
           botName: res.suggestedName,
-          projectName: proj.projectName,
+          projectName: linkedProjName || proj.projectName || '',
           repoPath: proj.repoPath,
           host: hostname(),
           templateSlug: bot.slug
