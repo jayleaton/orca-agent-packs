@@ -2,6 +2,22 @@
 
 An Orca `trusted-worker` plugin (no build step, no separate CLI install) that loads portable named agents, bot templates, skills, and MCP servers from Git repositories or local folders and applies them on whichever host runs the agent.
 
+## Install
+
+```sh
+orca plugin system on
+orca plugin install jayleaton/orca-agent-packs
+# Re-run with the printed --approve <fingerprint> flag to grant capabilities
+```
+
+For local development from a repository checkout:
+
+```sh
+orca plugin dev load ./plugin     # live reloads while developing
+# Or install from the local folder (plugin key: local.agent-packs):
+orca plugin install ./plugin
+```
+
 ## Bundled Starter Pack & First-Run Onboarding
 
 - **Zero-config starter pack:** A new installation with no configured packs automatically loads the bundled `starter-pack` (`plugin/starter-pack/`), containing:
