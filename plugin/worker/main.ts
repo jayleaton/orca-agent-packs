@@ -1,0 +1,703 @@
+import { existsSync } from 'node:fs'
+import { basename } from 'node:path'
+import type { OrcaWorkerApi } from 'orca/worker'
+import type {
+  PackAgentSummary,
+  PackSummary,
+  PacksSnapshot
+} from '../src/protocol'
+import { loadPackFromDir, slugify, type LoadedPack, type PackAgent } from './pack-parser'
+import {
+  localPackDir,
+  normalizePackGitUrl,
+  packSlugFromUrl,
+  parsePackUrls,
+  syncPackGitRepo
+} from './pack-sync'
+import { buildPackLaunchCommand } from './shell-builder'
+
+interface WorkspaceRecord {
+  id: string
+  name: string
+  branch: string
+  path: string
+  hostId: string | null
+}
+
+interface PendingCreate {
+  name: string
+  branch?: string
+  projectId: string
+  ts: number
+}
+
+interface PendingLaunch {
+  workspaceId: string
+  harness: string
+  agent: PackAgent
+  expiresAt: number
+}
+
+interface TerminalAgentBinding {
+  agent: PackAgent
+  prompted: boolean
+  launchedAt: number
+}
+
+export function matchAgentByLabel(
+  label: string | null | undefined,
+  agents: readonly PackAgent[],
+  harness?: string
+): PackAgent | null {
+  if (!label) return null
+  const normalized = label.trim().toLowerCase()
+  if (!normalized) return null
+
+  // Check whole label and the last path segment (e.g. "feat/cody-auth" -> "cody-auth").
+  const segments = [normalized]
+  const lastSlash = normalized.lastIndexOf('/')
+  if (lastSlash >= 0 && lastSlash + 1 < normalized.length) {
+    segments.push(normalized.slice(lastSlash + 1))
+  }
+
+  // Longest slug first so "spark-local" matches before "spark".
+  const sorted = [...agents].sort((a, b) => b.slug.length - a.slug.length)
+  for (const agent of sorted) {
+    const harnessMatches =
+      !harness ||
+      agent.harness === harness ||
+      agent.fallbacks.some((fb) => fb.harness === harness)
+    if (!harnessMatches) continue
+
+    for (const seg of segments) {
+      if (
+        seg === agent.slug ||
+        seg.startsWith(`${agent.slug}-`) ||
+        seg.startsWith(`${agent.slug}_`) ||
+        seg.startsWith(`${agent.slug}/`) ||
+        seg.startsWith(`${agent.slug} `)
+      ) {
+        return agent
+      }
+    }
+  }
+  return null
+}
+
+export function extractWorkspacePathFromId(workspaceId: string | null | undefined): string | null {
+  if (!workspaceId) return null
+  const sep = workspaceId.indexOf('::')
+  if (sep >= 0 && sep + 2 < workspaceId.length) {
+    return workspaceId.slice(sep + 2)
+  }
+  return null
+}
+
+export function matchAgentForWorkspace(
+  ws: { name?: string | null; branch?: string | null; path?: string | null } | null | undefined,
+  agents: readonly PackAgent[],
+  harness?: string
+): PackAgent | null {
+  if (!ws) return null
+  return (
+    matchAgentByLabel(ws.name, agents, harness) ??
+    matchAgentByLabel(ws.branch, agents, harness) ??
+    matchAgentByLabel(ws.path ? basename(ws.path) : null, agents, harness)
+  )
+}
+
+export function formatPromptWithInstructions(agent: PackAgent, prompt: string): string {
+  const instructions = agent.instructions.trim()
+  if (!instructions) return prompt
+  return `<agent-instructions agent="${agent.name}">\n${instructions}\n</agent-instructions>\n\n${prompt}`
+}
+
+export default async function activate(orca: OrcaWorkerApi): Promise<void> {
+  const packsBySlug = new Map<string, LoadedPack>()
+  const packStatus = new Map<string, PackSummary>()
+  const agentsBySlug = new Map<string, PackAgent>()
+  const workspacesById = new Map<string, WorkspaceRecord>()
+  const pendingCreates: PendingCreate[] = []
+  const pendingLaunches: PendingLaunch[] = []
+  const terminalBindings = new Map<string, TerminalAgentBinding>()
+  const pendingPromptAgents: { harness: string; agent: PackAgent; expiresAt: number }[] = []
+
+  let syncing = false
+  let inFlightSync: Promise<PacksSnapshot> | null = null
+  let syncQueued = false
+  let packUrlsText = ''
+  let selectedAgentSlug: string | null = null
+  let activeContext: {
+    workspaceId?: string
+    branch: string
+    displayName: string
+  } | null = null
+  let disposed = false
+
+  function rebuildAgentIndex(): void {
+    agentsBySlug.clear()
+    for (const pack of packsBySlug.values()) {
+      for (const agent of pack.agents) {
+        if (!agentsBySlug.has(agent.slug)) {
+          agentsBySlug.set(agent.slug, agent)
+        }
+      }
+    }
+  }
+
+  function listAgents(): PackAgent[] {
+    return [...agentsBySlug.values()].sort((a, b) => a.slug.localeCompare(b.slug))
+  }
+
+  function toAgentSummary(agent: PackAgent): PackAgentSummary {
+    const preview = agent.instructions.replace(/\s+/g, ' ').trim()
+    return {
+      slug: agent.slug,
+      name: agent.name,
+      description: agent.description,
+      harness: agent.harness,
+      ...(agent.model ? { model: agent.model } : {}),
+      ...(agent.effort ? { effort: agent.effort } : {}),
+      fallbacks: agent.fallbacks,
+      skills: agent.skills,
+      mcpServers: Object.keys(agent.mcp),
+      packSlug: agent.packSlug,
+      packUrl: agent.packUrl,
+      instructionsPreview: preview.length > 180 ? `${preview.slice(0, 177)}...` : preview
+    }
+  }
+
+  function buildSnapshot(): PacksSnapshot {
+    const agents = listAgents()
+    const activeWs = activeContext?.workspaceId
+      ? {
+          id: activeContext.workspaceId,
+          name: activeContext.displayName || activeContext.branch || activeContext.workspaceId,
+          branch: activeContext.branch || '',
+          matchedAgentSlug:
+            matchAgentForWorkspace(
+              { name: activeContext.displayName, branch: activeContext.branch },
+              agents
+            )?.slug ?? null
+        }
+      : null
+
+    return {
+      packUrlsText,
+      packs: [...packStatus.values()].sort((a, b) => a.slug.localeCompare(b.slug)),
+      agents: agents.map(toAgentSummary),
+      syncing,
+      selectedAgentSlug,
+      activeWorkspace: activeWs
+    }
+  }
+
+  function publishSnapshot(): void {
+    if (disposed) return
+    const snapshot = buildSnapshot()
+    try {
+      orca.panels.post('packs.updated', snapshot)
+    } catch {
+      // No open panel or worker shutting down.
+    }
+  }
+
+  function loadCachedPacksFromDisk(urls: string[]): void {
+    const activeSlugs = new Set<string>()
+    for (const rawUrl of urls) {
+      const url = normalizePackGitUrl(rawUrl)
+      const slug = packSlugFromUrl(url)
+      activeSlugs.add(slug)
+      const dir = localPackDir(slug)
+      if (existsSync(dir)) {
+        const loaded = loadPackFromDir(dir, slug, url)
+        packsBySlug.set(slug, loaded)
+        const existing = packStatus.get(slug)
+        packStatus.set(slug, {
+          slug,
+          url,
+          status: existing?.status ?? 'ready',
+          ...(existing?.lastSyncedAt ? { lastSyncedAt: existing.lastSyncedAt } : {}),
+          agentCount: loaded.agents.length,
+          skillCount: loaded.skills.length
+        })
+      } else if (!packStatus.has(slug)) {
+        packStatus.set(slug, {
+          slug,
+          url,
+          status: 'syncing',
+          agentCount: 0,
+          skillCount: 0
+        })
+      }
+    }
+    for (const slug of [...packsBySlug.keys()]) {
+      if (!activeSlugs.has(slug)) packsBySlug.delete(slug)
+    }
+    for (const slug of [...packStatus.keys()]) {
+      if (!activeSlugs.has(slug)) packStatus.delete(slug)
+    }
+    rebuildAgentIndex()
+  }
+
+  async function readConfiguredPackUrls(): Promise<string[]> {
+    try {
+      const raw = await orca.settings.get('packUrls')
+      packUrlsText = typeof raw === 'string' ? raw : ''
+      return parsePackUrls(raw)
+    } catch {
+      return []
+    }
+  }
+
+  function syncConfiguredPacks(): Promise<PacksSnapshot> {
+    if (inFlightSync) {
+      syncQueued = true
+      return inFlightSync.then(() => {
+        if (syncQueued) {
+          syncQueued = false
+          return syncConfiguredPacks()
+        }
+        return buildSnapshot()
+      })
+    }
+    inFlightSync = runSyncConfiguredPacks().finally(() => {
+      inFlightSync = null
+    })
+    return inFlightSync
+  }
+
+  async function runSyncConfiguredPacks(): Promise<PacksSnapshot> {
+    const urls = await readConfiguredPackUrls()
+    loadCachedPacksFromDisk(urls)
+    if (urls.length === 0) {
+      syncing = false
+      publishSnapshot()
+      return buildSnapshot()
+    }
+
+    syncing = true
+    for (const rawUrl of urls) {
+      const url = normalizePackGitUrl(rawUrl)
+      const slug = packSlugFromUrl(url)
+      const prev = packStatus.get(slug)
+      packStatus.set(slug, {
+        slug,
+        url,
+        status: 'syncing',
+        ...(prev?.lastSyncedAt ? { lastSyncedAt: prev.lastSyncedAt } : {}),
+        agentCount: prev?.agentCount ?? 0,
+        skillCount: prev?.skillCount ?? 0
+      })
+    }
+    publishSnapshot()
+
+    await Promise.all(
+      urls.map(async (rawUrl) => {
+        const url = normalizePackGitUrl(rawUrl)
+        const slug = packSlugFromUrl(url)
+        try {
+          const synced = await syncPackGitRepo(url)
+          const loaded = loadPackFromDir(synced.dir, synced.slug, synced.url)
+          packsBySlug.set(slug, loaded)
+          packStatus.set(slug, {
+            slug,
+            url,
+            status: 'ready',
+            lastSyncedAt: Date.now(),
+            agentCount: loaded.agents.length,
+            skillCount: loaded.skills.length
+          })
+          orca.log(`Synced pack ${slug}: ${loaded.agents.length} agents, ${loaded.skills.length} skills`)
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          const dir = localPackDir(slug)
+          const fallbackPack = existsSync(dir) ? loadPackFromDir(dir, slug, url) : null
+          if (fallbackPack) {
+            packsBySlug.set(slug, fallbackPack)
+          }
+          packStatus.set(slug, {
+            slug,
+            url,
+            status: 'error',
+            error: message,
+            agentCount: fallbackPack?.agents.length ?? 0,
+            skillCount: fallbackPack?.skills.length ?? 0
+          })
+          orca.log(`Failed to sync pack ${slug}: ${message}`)
+        }
+      })
+    )
+
+    rebuildAgentIndex()
+    syncing = false
+    publishSnapshot()
+    return buildSnapshot()
+  }
+
+  async function refreshWorkspaces(timeoutMs = 1500): Promise<void> {
+    if (!orca.host.has('workspace.list')) return
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    try {
+      const res = await orca.host.call('workspace.list', {}, { signal: controller.signal })
+      workspacesById.clear()
+      for (const ws of res.workspaces) {
+        workspacesById.set(ws.id, {
+          id: ws.id,
+          name: ws.name,
+          branch: ws.branch ?? '',
+          path: ws.path,
+          hostId: ws.hostId
+        })
+      }
+    } catch {
+      // Non-fatal; workspace events and create hooks also keep the cache fresh.
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  function pruneStaleState(): void {
+    const now = Date.now()
+    while (pendingCreates.length > 0 && now - pendingCreates[0].ts > 30_000) {
+      pendingCreates.shift()
+    }
+    for (let i = pendingLaunches.length - 1; i >= 0; i--) {
+      if (pendingLaunches[i].expiresAt < now) pendingLaunches.splice(i, 1)
+    }
+    for (let i = pendingPromptAgents.length - 1; i >= 0; i--) {
+      if (pendingPromptAgents[i].expiresAt < now) pendingPromptAgents.splice(i, 1)
+    }
+    // Keep terminal bindings bounded (24h).
+    for (const [tid, binding] of terminalBindings) {
+      if (now - binding.launchedAt > 24 * 60 * 60_000) {
+        terminalBindings.delete(tid)
+      }
+    }
+  }
+
+  function consumePendingLaunch(workspaceId: string | null, harness: string): PackAgent | null {
+    pruneStaleState()
+    const idx = pendingLaunches.findIndex(
+      (item) =>
+        item.harness === harness &&
+        (!workspaceId || item.workspaceId === workspaceId)
+    )
+    if (idx === -1) return null
+    const [matched] = pendingLaunches.splice(idx, 1)
+    return matched.agent
+  }
+
+  async function launchPackAgentInWorkspace(
+    slug: string,
+    prompt?: string
+  ): Promise<{ terminalId: string; workspaceId: string; agent: string }> {
+    const agent = agentsBySlug.get(slugify(slug))
+    if (!agent) {
+      throw new Error(`Unknown pack agent: ${slug}`)
+    }
+    const ctx = await orca.host.call('workspace.readContext')
+    if (!ctx?.workspaceId) {
+      throw new Error('No active workspace. Open or focus a workspace first.')
+    }
+    pendingLaunches.push({
+      workspaceId: ctx.workspaceId,
+      harness: agent.harness,
+      agent,
+      expiresAt: Date.now() + 30_000
+    })
+    const res = await orca.host.call('agent.launch', {
+      workspaceId: ctx.workspaceId,
+      agent: agent.harness,
+      ...(prompt && prompt.trim() ? { prompt: prompt.trim() } : {})
+    })
+    return {
+      terminalId: res.terminalId,
+      workspaceId: ctx.workspaceId,
+      agent: agent.slug
+    }
+  }
+
+  // Restore saved panel selection.
+  try {
+    const saved = await orca.storage.get('selectedAgentSlug')
+    if (typeof saved === 'string' && saved.trim()) {
+      selectedAgentSlug = saved.trim()
+    }
+  } catch {
+    // Ignore storage read failure.
+  }
+
+  // Load any already-cloned packs synchronously so hooks are immediately warm.
+  const initialUrls = await readConfiguredPackUrls()
+  loadCachedPacksFromDisk(initialUrls)
+
+  // Hooks: must stay well under the 2s hook budget (no git/network I/O here).
+  orca.hooks.on('workspace.create.before', (event, next) => {
+    pruneStaleState()
+    pendingCreates.push({
+      name: event.name,
+      branch: event.branch,
+      projectId: event.projectId,
+      ts: Date.now()
+    })
+    return next(event)
+  })
+
+  orca.hooks.on('workspace.create.after', (event) => {
+    pruneStaleState()
+    let matchedName = event.branch || basename(event.path)
+    const idx = pendingCreates.findIndex(
+      (c) => (c.branch && c.branch === event.branch) || c.name === event.branch
+    )
+    if (idx !== -1) {
+      matchedName = pendingCreates[idx].name
+      pendingCreates.splice(idx, 1)
+    } else if (pendingCreates.length > 0) {
+      const latest = pendingCreates.pop()!
+      matchedName = latest.name
+    }
+    workspacesById.set(event.workspaceId, {
+      id: event.workspaceId,
+      name: matchedName,
+      branch: event.branch,
+      path: event.path,
+      hostId: null
+    })
+  })
+
+  orca.hooks.on('agent.launch.before', async (event, next) => {
+    pruneStaleState()
+    const agents = listAgents()
+    if (agents.length === 0) {
+      orca.log(`agent.launch.before skipped (no agents loaded): agent=${event.agent} workspace=${event.workspaceId ?? 'none'}`)
+      return next(event)
+    }
+
+    let matched: PackAgent | null = consumePendingLaunch(event.workspaceId, event.agent)
+
+    if (!matched && event.workspaceId) {
+      let ws = workspacesById.get(event.workspaceId)
+      if (!ws && activeContext?.workspaceId === event.workspaceId) {
+        ws = {
+          id: event.workspaceId,
+          name: activeContext.displayName,
+          branch: activeContext.branch,
+          path: extractWorkspacePathFromId(event.workspaceId) ?? '',
+          hostId: null
+        }
+      }
+      if (ws) {
+        matched = matchAgentForWorkspace(ws, agents, event.agent)
+      }
+      // Fast synchronous fallback: Orca worktree IDs embed "<repoId>::<worktreePath>".
+      if (!matched) {
+        const idPath = extractWorkspacePathFromId(event.workspaceId)
+        if (idPath) {
+          matched = matchAgentByLabel(basename(idPath), agents, event.agent)
+        }
+      }
+      if (!matched && !ws) {
+        await refreshWorkspaces(450)
+        ws = workspacesById.get(event.workspaceId)
+        matched = matchAgentForWorkspace(ws, agents, event.agent)
+      }
+    }
+
+    if (!matched) {
+      orca.log(`agent.launch.before unmatched: agent=${event.agent} workspace=${event.workspaceId ?? 'none'}`)
+      return next(event)
+    }
+
+    const matchedWs = event.workspaceId ? workspacesById.get(event.workspaceId) : undefined
+    const isRemoteOrWsl = Boolean(
+      (matchedWs?.hostId && matchedWs.hostId !== 'local') ||
+        (matchedWs?.path && /^(?:\\\\wsl(?:\.localhost|\$)\\|\/\/wsl\.localhost\/)/i.test(matchedWs.path))
+    )
+    const command = buildPackLaunchCommand({
+      agent: matched,
+      launchedHarness: event.agent,
+      originalCommand: event.command,
+      windowsPowerShell: process.platform === 'win32' && !isRemoteOrWsl
+    })
+
+    if (event.terminalId) {
+      terminalBindings.set(event.terminalId, {
+        agent: matched,
+        prompted: false,
+        launchedAt: Date.now()
+      })
+    } else {
+      pendingPromptAgents.push({
+        harness: event.agent,
+        agent: matched,
+        expiresAt: Date.now() + 60_000
+      })
+    }
+
+    orca.log(
+      `Applied pack agent "${matched.slug}" (${matched.harness}/${matched.model ?? 'default'} effort=${matched.effort ?? 'default'})` +
+        ` to workspace=${event.workspaceId ?? 'none'} terminal=${event.terminalId ?? 'pending'}`
+    )
+
+    return next({
+      ...event,
+      command,
+      env: {
+        ...event.env,
+        AGENT_PACK_AGENT: matched.slug,
+        AGENT_PACK_NAME: matched.name,
+        AGENT_PACK_REPO: matched.packSlug
+      }
+    })
+  })
+
+  orca.hooks.on('agent.prompt.before', (event, next) => {
+    pruneStaleState()
+    let binding = terminalBindings.get(event.terminalId)
+    if (!binding && pendingPromptAgents.length > 0) {
+      const idx = pendingPromptAgents.findIndex(
+        (item) => !event.agent || item.harness === event.agent
+      )
+      if (idx !== -1) {
+        const [claimed] = pendingPromptAgents.splice(idx, 1)
+        binding = { agent: claimed.agent, prompted: false, launchedAt: Date.now() }
+        terminalBindings.set(event.terminalId, binding)
+      }
+    }
+
+    if (!binding || binding.prompted) {
+      return next(event)
+    }
+    binding.prompted = true
+    if (!binding.agent.instructions.trim()) {
+      return next(event)
+    }
+
+    orca.log(`Prepended instructions for "${binding.agent.slug}" on terminal ${event.terminalId}`)
+    return next({
+      ...event,
+      prompt: formatPromptWithInstructions(binding.agent, event.prompt)
+    })
+  })
+
+  // Events keep workspace cache and active context fresh without polling.
+  orca.events.on('workspace.created', (event) => {
+    const id = event.workspaceListId ?? event.workspaceId
+    const existing = workspacesById.get(event.workspaceId) ?? workspacesById.get(id)
+    const record: WorkspaceRecord = {
+      id,
+      name: existing?.name || event.branch || basename(event.path),
+      branch: event.branch,
+      path: event.path,
+      hostId: existing?.hostId ?? null
+    }
+    workspacesById.set(event.workspaceId, record)
+    workspacesById.set(id, record)
+  })
+
+  orca.events.on('workspace.removed', (event) => {
+    workspacesById.delete(event.workspaceId)
+    if (event.workspaceListId) workspacesById.delete(event.workspaceListId)
+  })
+
+  orca.events.on('workspace.changed', (event) => {
+    activeContext = event.context
+      ? {
+          workspaceId: event.context.workspaceId,
+          branch: event.context.branch,
+          displayName: event.context.displayName
+        }
+      : null
+    if (event.context?.workspaceId) {
+      const prev = workspacesById.get(event.context.workspaceId)
+      workspacesById.set(event.context.workspaceId, {
+        id: event.context.workspaceId,
+        name: event.context.displayName || prev?.name || event.context.branch,
+        branch: event.context.branch || prev?.branch || '',
+        path: prev?.path ?? '',
+        hostId: prev?.hostId ?? null
+      })
+    }
+    publishSnapshot()
+  })
+
+  // React to settings updates immediately.
+  orca.settings.onDidChange(({ key }) => {
+    if (key === 'packUrls') {
+      void syncConfiguredPacks()
+    }
+  })
+
+  // Panel RPC bridge.
+  orca.panels.handle('packs.state', () => buildSnapshot())
+  orca.panels.handle('packs.sync', () => syncConfiguredPacks())
+  orca.panels.handle('packs.setPackUrls', async ({ packUrls }) => {
+    const nextValue = typeof packUrls === 'string' ? packUrls : ''
+    await orca.settings.set('packUrls', nextValue)
+    packUrlsText = nextValue
+    return syncConfiguredPacks()
+  })
+  orca.panels.handle('packs.select', async ({ slug }) => {
+    selectedAgentSlug = slug ? slugify(slug) : null
+    await orca.storage.set('selectedAgentSlug', selectedAgentSlug)
+    publishSnapshot()
+    return { selectedAgentSlug }
+  })
+  orca.panels.handle('packs.launch', async ({ slug, prompt }) => {
+    return launchPackAgentInWorkspace(slug, prompt)
+  })
+
+  // Command palette entries.
+  orca.commands.register('sync-packs', async () => {
+    const snap = await syncConfiguredPacks()
+    await orca.host.call('notifications.show', {
+      title: 'Agent Packs synced',
+      body: `${snap.packs.length} pack(s), ${snap.agents.length} agent(s) ready.`
+    })
+    return { packs: snap.packs.length, agents: snap.agents.length }
+  })
+
+  orca.commands.register('launch-from-pack', async () => {
+    const agents = listAgents()
+    if (agents.length === 0) {
+      await orca.host.call('notifications.show', {
+        title: 'Agent Packs',
+        body: 'No agents loaded yet. Add a pack Git URL in Settings → Plugins → Agent Packs.'
+      })
+      return { launched: false, reason: 'no_agents' }
+    }
+
+    const defaultSetting = await orca.settings.get('defaultAgent').catch(() => '')
+    const defaultSlug = typeof defaultSetting === 'string' && defaultSetting.trim()
+      ? slugify(defaultSetting)
+      : null
+
+    // Pick selected agent in panel -> workspace prefix match -> defaultAgent setting -> first agent.
+    const ctx = await orca.host.call('workspace.readContext').catch(() => null)
+    const wsMatch = ctx
+      ? matchAgentForWorkspace({ name: ctx.displayName, branch: ctx.branch }, agents)
+      : null
+    const chosenSlug =
+      (selectedAgentSlug && agentsBySlug.has(selectedAgentSlug) ? selectedAgentSlug : null) ??
+      wsMatch?.slug ??
+      (defaultSlug && agentsBySlug.has(defaultSlug) ? defaultSlug : null) ??
+      agents[0].slug
+
+    const launched = await launchPackAgentInWorkspace(chosenSlug)
+    await orca.host.call('notifications.show', {
+      title: `Launched ${agentsBySlug.get(chosenSlug)?.name ?? chosenSlug}`,
+      body: `Started in active workspace (${agentsBySlug.get(chosenSlug)?.harness}).`
+    })
+    return { launched: true, ...launched }
+  })
+
+  // Background warmup (never blocks activate).
+  void refreshWorkspaces()
+  void syncConfiguredPacks()
+}
+
+export function deactivate(): void {
+  // Worker teardown is handled by Orca; nothing persistent to flush.
+}
