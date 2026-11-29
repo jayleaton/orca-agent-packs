@@ -1618,16 +1618,21 @@ test('agy shim routes to Agent Storage launcher when present, falls back to stoc
     }).trim()
     assert.equal(fallbackOut, 'STOCK:hello')
 
-    // With Agent Storage launcher present, shim prefers it over stock ~/.local/bin/agy.
+    // With Agent Storage launcher present, shim prefers it over stock ~/.local/bin/agy AND
+    // strips the shim dir from PATH so the launcher resolving `agy` on PATH does not recurse.
     const launcherDir = join(tmpHome, 'Library', 'Application Support', 'agent-storage', 'bin')
     mkdirSync(launcherDir, { recursive: true })
     const launcherAgy = join(launcherDir, 'agy')
-    writeFileSync(launcherAgy, '#!/usr/bin/env sh\necho "LAUNCHER:$*"\n', { mode: 0o755 })
+    writeFileSync(
+      launcherAgy,
+      '#!/usr/bin/env sh\nprintf "LAUNCHER->"\nexec agy "$@"\n',
+      { mode: 0o755 }
+    )
     const launcherOut = execFileSync(shimPath, ['acp', '--flag'], {
-      env: { ...process.env, HOME: tmpHome, PATH: `${agyShimDir(tmpHome)}:/usr/bin:/bin` },
+      env: { ...process.env, HOME: tmpHome, PATH: `${agyShimDir(tmpHome)}:${stockDir}:/usr/bin:/bin` },
       encoding: 'utf8'
     }).trim()
-    assert.equal(launcherOut, 'LAUNCHER:acp --flag')
+    assert.equal(launcherOut, 'LAUNCHER->STOCK:acp --flag')
 
     // Windows shim + PowerShell profile generation.
     const winHome = join(tmpHome, 'win-home')
