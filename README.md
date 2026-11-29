@@ -25,3 +25,9 @@ An Orca plugin that lets you define portable named agents (harness, model, effor
    - From **Orchestration**: `orca orchestration worker-start --worktree new-child --repo <project> --name cody-task --agent antigravity --spec "..."`
    - From the **Agent Packs** sidebar panel: click **Run \<agent\> here**
    - From the **Command Palette**: run **Launch agent from pack…**
+
+## Chat UI vs Terminal Mode Notes
+
+- **`AGENT_PACK_AGENT` / `AGENT_PACK_NAME` / `AGENT_PACK_REPO`:** Set for every harness in Terminal mode (via `agent.launch.before`) and for Claude Code in Chat UI mode (via `.claude/settings.local.json` `env`). Antigravity, Codex, and OpenCode do not read arbitrary environment variables from workspace config files in Chat UI mode, so those env vars are terminal-mode only on those harnesses.
+- **Claude effort in Chat UI mode:** Passing `--effort <level>` to `orca orchestration worker-start` (and/or writing `effortLevel` in `.claude/settings.local.json`) sets the real Anthropic API `output_config.effort` on every request; verify against the session JSONL `api-request` entry rather than relying on the model's self-report.
+- **Bot concurrency (`maxParallelWorkers`):** `bots/<slug>/bot.md` supports `maxParallelWorkers: <n>` (defaults to `15`), interpolated into `SOUL.md` via `{{maxParallelWorkers}}`.

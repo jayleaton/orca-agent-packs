@@ -114,6 +114,7 @@ export interface BotDraftInput {
   harness: string
   model?: string
   effort?: string
+  maxParallelWorkers?: number
   skills: string[]
   automations: BotAutomationSpec[]
   soul: string
@@ -131,6 +132,9 @@ export function serializeBotMarkdown(input: BotDraftInput): string {
   }
   if (input.effort?.trim()) {
     lines.push(`effort: ${input.effort.trim()}`)
+  }
+  if (typeof input.maxParallelWorkers === 'number' && input.maxParallelWorkers > 0) {
+    lines.push(`maxParallelWorkers: ${Math.floor(input.maxParallelWorkers)}`)
   }
   if (input.skills.length > 0) {
     lines.push('skills:')

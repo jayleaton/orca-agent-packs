@@ -44,6 +44,7 @@ export interface PackBotSummary {
   harness: string
   model?: string
   effort?: string
+  maxParallelWorkers?: number
   skills: string[]
   automations: BotAutomationSpec[]
   packSlug: string
@@ -129,6 +130,7 @@ export interface SaveBotRequest {
   harness: string
   model?: string
   effort?: string
+  maxParallelWorkers?: number
   skills: string[]
   automations: BotAutomationSpec[]
   soul: string
