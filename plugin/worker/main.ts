@@ -1806,7 +1806,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
 
     // Preserve an existing bot's synced project unless the caller explicitly specifies a new projectName.
-    const preferredProjectName = req.projectName?.trim() || target.syncedProject || proj.projectName
+    const preferredProjectName = args.projectName?.trim() || target.syncedProject || proj.projectName
     let effectiveProject: { name: string; path?: string } | undefined
     if (preferredProjectName) {
       const resolvedPref =
