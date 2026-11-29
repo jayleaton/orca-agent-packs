@@ -261,6 +261,7 @@ export interface FleetCounts {
   running: number
   needsYou: number
   waiting: number
+  failed: number
   doneToday: number
 }
 
@@ -301,6 +302,11 @@ export interface FleetWorkerRow {
   model?: string
   effort?: string
   observedSource?: string
+  actualSource?: 'session-jsonl' | 'launch-effective' | 'workspace-config' | 'configured'
+  configuredHarness?: string
+  configuredModel?: string
+  configuredEffort?: string
+  mismatchWarning?: string
   note?: string
 }
 

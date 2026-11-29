@@ -60,7 +60,7 @@ const EMPTY_SNAPSHOT: PacksSnapshot = {
 
 const EMPTY_FLEET: FleetSnapshot = {
   updatedAt: 0,
-  counts: { running: 0, needsYou: 0, waiting: 0, doneToday: 0 },
+  counts: { running: 0, needsYou: 0, waiting: 0, failed: 0, doneToday: 0 },
   bots: [],
   hosts: [],
   quotaWarnings: [],
@@ -1720,6 +1720,7 @@ function FleetSummaryPopover({ fleet }: { fleet: FleetSnapshot }) {
           <Badge tone="accent">{counts.running} running</Badge>
           <Badge tone={counts.needsYou > 0 ? 'danger' : 'neutral'}>{counts.needsYou} need you</Badge>
           <Badge tone={counts.waiting > 0 ? 'warning' : 'neutral'}>{counts.waiting} waiting</Badge>
+          {counts.failed > 0 ? <Badge tone="danger">{counts.failed} failed</Badge> : null}
           <Badge tone="success">{counts.doneToday} done today</Badge>
         </Row>
 
@@ -1806,6 +1807,7 @@ function FleetTab({
         <Badge tone={counts.running > 0 ? 'accent' : 'neutral'}>Running: {counts.running}</Badge>
         <Badge tone={counts.needsYou > 0 ? 'danger' : 'neutral'}>Needs you: {counts.needsYou}</Badge>
         <Badge tone={counts.waiting > 0 ? 'warning' : 'neutral'}>Waiting: {counts.waiting}</Badge>
+        {counts.failed > 0 ? <Badge tone="danger">Failed: {counts.failed}</Badge> : null}
         <Badge tone={counts.doneToday > 0 ? 'success' : 'neutral'}>Done today: {counts.doneToday}</Badge>
       </Row>
 
@@ -1926,24 +1928,32 @@ function FleetTab({
                         {item.workers.length > 0 ? (
                           <List label={`Workers for ${item.title}`}>
                             {item.workers.map((w) => {
-                              const modelPart = w.model
-                                ? `${w.model}${w.effort ? ` · ${w.effort}` : ''}`
-                                : w.harness || 'pack'
+                              const harnessPart = w.harness ? `${w.harness}` : ''
+                              const modelBase = w.model
+                                ? `${harnessPart ? `${harnessPart}/` : ''}${w.model}${w.effort ? ` · ${w.effort}` : ''}`
+                                : harnessPart || 'unknown'
+                              const modelPart =
+                                w.actualSource === 'configured'
+                                  ? `${modelBase} (configured)`
+                                  : modelBase
                               const elapsed = formatElapsed(w.startedAt, w.settledAt)
-                              const desc = `${w.worktreeName} · ${w.host} · ${elapsed} · ${modelPart}${w.note ? ` · ${w.note}` : ''}`
+                              const warningPart = w.mismatchWarning ? ` · ${w.mismatchWarning}` : ''
+                              const desc = `${w.worktreeName} · ${w.host} · ${elapsed} · ${modelPart}${warningPart}${w.note ? ` · ${w.note}` : ''}`
                               return (
                                 <ListItem
                                   key={w.id}
                                   title={`${w.agentName} (${w.state})`}
                                   description={desc}
                                   icon={
-                                    w.state === 'running'
-                                      ? 'play'
-                                      : w.state === 'done'
-                                        ? 'check'
-                                        : w.state === 'failed' || w.state === 'needs-you'
-                                          ? 'warning'
-                                          : 'pause'
+                                    w.state === 'failed'
+                                      ? 'error'
+                                      : w.mismatchWarning || w.state === 'needs-you'
+                                        ? 'warning'
+                                        : w.state === 'running'
+                                          ? 'play'
+                                          : w.state === 'done'
+                                            ? 'check'
+                                            : 'pause'
                                   }
                                   disabled={Boolean(busy)}
                                   onPress={() =>

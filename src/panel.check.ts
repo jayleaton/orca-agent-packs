@@ -16,7 +16,7 @@ const EMPTY_STATE = {
 
 const EMPTY_FLEET = {
   updatedAt: 0,
-  counts: { running: 0, needsYou: 0, waiting: 0, doneToday: 0 },
+  counts: { running: 0, needsYou: 0, waiting: 0, failed: 0, doneToday: 0 },
   bots: [],
   hosts: [],
   quotaWarnings: [],
@@ -138,7 +138,7 @@ const LOADED_STATE = {
 
 const LOADED_FLEET = {
   updatedAt: 1795930200000,
-  counts: { running: 2, needsYou: 1, waiting: 0, doneToday: 3 },
+  counts: { running: 2, needsYou: 1, waiting: 0, failed: 0, doneToday: 3 },
   bots: [
     {
       botId: 'bot-1',
