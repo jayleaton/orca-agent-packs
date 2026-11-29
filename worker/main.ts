@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, watch, type FSWatcher } from 'node:fs'
 import { hostname } from 'node:os'
-import { basename } from 'node:path'
+import { basename, delimiter } from 'node:path'
 import { promisify } from 'node:util'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type {
@@ -14,6 +14,18 @@ import type {
   PacksSnapshot,
   PendingCaptainSetup
 } from '../src/protocol'
+import { agyShimDir, ensureAgyShim } from './agy-shim'
+import {
+  appendBotIntentResult,
+  clearAllPendingBotIntents,
+  ensureBotCli,
+  matchInstalledBotForIntent,
+  readPendingBotIntents,
+  registerPendingBotIntent,
+  removePendingBotIntent,
+  toPendingCaptainSetup,
+  type PendingBotIntent
+} from './bot-intent'
 import {
   collectFleetSnapshot,
   formatFleetStatusBar,
@@ -75,6 +87,7 @@ let activePeriodicTimer: ReturnType<typeof setInterval> | null = null
 let activeFleetTimer: ReturnType<typeof setInterval> | null = null
 let activeFleetDebounce: ReturnType<typeof setTimeout> | null = null
 let activeCaptainWatchTimer: ReturnType<typeof setInterval> | null = null
+let activeBotsFsWatcher: FSWatcher | null = null
 let activeDisposer: (() => void) | null = null
 
 interface WorkspaceRecord {
@@ -228,6 +241,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (activeCaptainWatchTimer) {
       clearInterval(activeCaptainWatchTimer)
       activeCaptainWatchTimer = null
+    }
+    if (activeBotsFsWatcher) {
+      try {
+        activeBotsFsWatcher.close()
+      } catch {
+        // Ignore watcher close errors.
+      }
+      activeBotsFsWatcher = null
     }
   }
   clearAllTimers()
@@ -1168,8 +1189,30 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
     }
 
+    const shimPathEnv = (baseEnv: Record<string, string | undefined> | undefined): Record<string, string> => {
+      const out: Record<string, string> = {}
+      if (baseEnv) {
+        for (const [k, v] of Object.entries(baseEnv)) {
+          if (typeof v === 'string') out[k] = v
+        }
+      }
+      if (event.agent === 'antigravity') {
+        const binDir = agyShimDir()
+        const pathKey = Object.keys(out).find((k) => k.toLowerCase() === 'path') ?? (process.platform === 'win32' ? 'Path' : 'PATH')
+        const existingPath = out[pathKey] ?? process.env[pathKey] ?? process.env.PATH ?? ''
+        const parts = existingPath.split(delimiter).filter(Boolean)
+        if (parts[0] !== binDir) {
+          out[pathKey] = [binDir, ...parts.filter((p) => p !== binDir)].join(delimiter)
+        }
+      }
+      return out
+    }
+
     if (!matched) {
       orca.log(`agent.launch.before unmatched: agent=${event.agent} workspace=${event.workspaceId ?? 'none'}`)
+      if (event.agent === 'antigravity') {
+        return next({ ...event, env: shimPathEnv(event.env) })
+      }
       return next(event)
     }
 
@@ -1225,7 +1268,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       ...event,
       command,
       env: {
-        ...event.env,
+        ...shimPathEnv(event.env),
         AGENT_PACK_AGENT: matched.slug,
         AGENT_PACK_NAME: matched.name,
         AGENT_PACK_REPO: matched.packSlug
@@ -1871,10 +1914,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     repoPath?: string
     host?: string
     templateSlug?: string
-  }): Promise<void> {
+  }): Promise<{ recorded: boolean; commitSha?: string }> {
     const pack = packsBySlug.get(args.packSlug)
     const status = packStatus.get(args.packSlug)
-    if (!pack && !status) return
+    if (!pack && !status) return { recorded: false }
     const packDir = pack?.dir ?? localPackDir(args.packSlug)
     const packUrl = pack?.url ?? status?.url ?? ''
     const current = readPackMeta(packDir, args.packSlug)
@@ -1888,43 +1931,45 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         ...(args.templateSlug ? { templateSlug: args.templateSlug } : {})
       }
     }
-    await savePackMeta({
-      packDir,
-      packSlug: args.packSlug,
-      packUrl,
-      patch: { botProjectLinks: nextLinks },
-      commitMsg: `Link bot ${args.botName} to project ${args.projectName}`
-    }).catch(() => undefined)
-  }
-
-  function stopCaptainWatcher(): void {
-    if (activeCaptainWatchTimer) {
-      clearInterval(activeCaptainWatchTimer)
-      activeCaptainWatchTimer = null
+    try {
+      await savePackMeta({
+        packDir,
+        packSlug: args.packSlug,
+        packUrl,
+        patch: { botProjectLinks: nextLinks },
+        commitMsg: `Link bot ${args.botName} to project ${args.projectName}`
+      })
+      const head = await readPackHeadInfo(packDir)
+      return { recorded: true, ...(head.commitSha ? { commitSha: head.commitSha } : {}) }
+    } catch {
+      return { recorded: false }
     }
   }
 
-  async function tryAutoSyncPendingCaptain(): Promise<boolean> {
-    if (!pendingCaptain) return false
-    const wanted = pendingCaptain
-    const installed = listInstalledOrcaBots()
-    const expectedSlug = slugify(wanted.botName)
-    const matched = installed.find(
-      (b) =>
-        b.name.toLowerCase() === wanted.botName.toLowerCase() ||
-        b.folder.toLowerCase() === expectedSlug ||
-        (wanted.projectName && b.folder.toLowerCase().includes(slugify(wanted.projectName)))
-    )
-    if (!matched) {
-      // Stop watching after 10 minutes to avoid dangling timers.
-      if (Date.now() - wanted.createdAt > 10 * 60_000) {
-        pendingCaptain = null
-        stopCaptainWatcher()
-        publishSnapshot()
+  let inFlightIntentSync: Promise<boolean> | null = null
+
+  function refreshPendingCaptainFromDisk(): PendingBotIntent[] {
+    const now = Date.now()
+    const raw = readPendingBotIntents()
+    const fresh = raw.filter((item) => now - (item.createdAt || 0) <= 15 * 60_000)
+    if (fresh.length !== raw.length) {
+      for (const expired of raw) {
+        if (!fresh.some((f) => f.id === expired.id)) {
+          removePendingBotIntent(expired.id)
+        }
       }
-      return false
     }
+    const nextPending = toPendingCaptainSetup(fresh[0] ?? null)
+    const changed = JSON.stringify(pendingCaptain) !== JSON.stringify(nextPending)
+    pendingCaptain = nextPending
+    if (changed) publishSnapshot()
+    return fresh
+  }
 
+  async function applySingleBotIntent(
+    wanted: PendingBotIntent,
+    matched: ReturnType<typeof listInstalledOrcaBots>[number]
+  ): Promise<boolean> {
     const template = botsBySlug.get(slugify(wanted.templateSlug)) ?? listBots()[0]
     if (!template) return false
     const packDir = localPackDir(template.packSlug)
@@ -1933,50 +1978,133 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const botOverride: PackBot = {
       ...template,
       name: wanted.botName,
-      harness: wanted.harness,
-      ...(wanted.model ? { model: wanted.model } : {}),
-      ...(wanted.effort ? { effort: wanted.effort } : {}),
-      ...(wanted.maxParallelWorkers ? { maxParallelWorkers: wanted.maxParallelWorkers } : {}),
-      skills: wanted.skills,
-      automations: wanted.automations,
-      soul: wanted.soul
+      harness: wanted.harness || template.harness,
+      ...(wanted.model ?? template.model ? { model: wanted.model ?? template.model } : {}),
+      ...(wanted.effort ?? template.effort ? { effort: wanted.effort ?? template.effort } : {}),
+      ...(wanted.maxParallelWorkers ?? template.maxParallelWorkers
+        ? { maxParallelWorkers: wanted.maxParallelWorkers ?? template.maxParallelWorkers }
+        : {}),
+      skills: wanted.skills && wanted.skills.length > 0 ? wanted.skills : template.skills,
+      automations: wanted.automations ? wanted.automations : template.automations,
+      soul: wanted.soul && wanted.soul.trim() ? wanted.soul : template.soul
     }
+    const projectScope = wanted.projectName
+      ? { name: wanted.projectName, ...(wanted.repoPath ? { path: wanted.repoPath } : {}) }
+      : undefined
+
     const res = syncPackBotToHome({
       bot: botOverride,
       botHomeDir: matched.folderPath,
       botName: matched.name,
       packDir,
-      project: { name: wanted.projectName, ...(wanted.repoPath ? { path: wanted.repoPath } : {}) },
+      project: projectScope,
       agents: listAgents()
     })
-    await syncBotAutomations({
+    const autoRes = await syncBotAutomations({
       bot: botOverride,
       botName: matched.name,
       botId: matched.id,
       botAgent: matched.agent,
-      project: { name: wanted.projectName, ...(wanted.repoPath ? { path: wanted.repoPath } : {}) }
-    }).catch(() => undefined)
-    await recordBotProjectLinkInPack({
-      packSlug: template.packSlug,
-      botFolder: matched.folder,
+      project: projectScope
+    }).catch(() => ({ created: [] as string[], updated: [] as string[], existing: [] as string[], warnings: [] as string[] }))
+
+    let linkResult: { recorded: boolean; commitSha?: string } = { recorded: false }
+    if (wanted.projectName) {
+      linkResult = await recordBotProjectLinkInPack({
+        packSlug: template.packSlug,
+        botFolder: matched.folder,
+        botName: matched.name,
+        projectName: wanted.projectName,
+        repoPath: wanted.repoPath,
+        host: wanted.host,
+        templateSlug: template.slug
+      })
+    }
+
+    removePendingBotIntent(wanted.id)
+    appendBotIntentResult({
+      intentId: wanted.id,
       botName: matched.name,
-      projectName: wanted.projectName,
-      repoPath: wanted.repoPath,
-      host: wanted.host,
-      templateSlug: template.slug
+      botFolder: matched.folder,
+      botId: matched.id,
+      templateSlug: template.slug,
+      ...(wanted.projectName ? { projectName: wanted.projectName } : {}),
+      ...(wanted.repoPath ? { repoPath: wanted.repoPath } : {}),
+      ...(wanted.host ? { host: wanted.host } : {}),
+      writtenPaths: res.writtenPaths,
+      automationsCreated: autoRes.created,
+      automationsUpdated: autoRes.updated,
+      linkRecorded: linkResult.recorded,
+      packSlug: template.packSlug,
+      ...(linkResult.commitSha ? { packCommitSha: linkResult.commitSha } : {}),
+      syncedAt: Date.now()
     })
-    pendingCaptain = null
-    stopCaptainWatcher()
-    orca.log(`Auto-synced new Captain "${matched.name}" for project ${wanted.projectName}: ${res.message}`)
+
+    refreshPendingCaptainFromDisk()
+    const scopeLabel = wanted.projectName ? ` for project ${wanted.projectName}` : ''
+    orca.log(`Auto-synced bot "${matched.name}" (${template.slug})${scopeLabel}: ${res.message}`)
     publishSnapshot()
     scheduleFleetRefresh(100)
     await orca.host
       .call('notifications.show', {
-        title: `Captain synced: ${matched.name}`,
-        body: `Applied SOUL.md, skills, settings, and automations for ${wanted.projectName}.`
+        title: `Bot synced: ${matched.name}`,
+        body: `Applied ${template.slug} SOUL.md, skills, settings, and automations${scopeLabel}.`
       })
       .catch(() => undefined)
     return true
+  }
+
+  function tryAutoSyncPendingIntents(): Promise<boolean> {
+    if (inFlightIntentSync) return inFlightIntentSync
+    inFlightIntentSync = (async () => {
+      const intents = refreshPendingCaptainFromDisk()
+      if (intents.length === 0) return false
+      const installed = listInstalledOrcaBots()
+      if (installed.length === 0) return false
+      const existingLinkedFolders = new Set<string>()
+      for (const pack of packsBySlug.values()) {
+        const meta = readPackMeta(pack.dir, pack.slug)
+        for (const folder of Object.keys(meta.botProjectLinks ?? {})) {
+          existingLinkedFolders.add(folder.toLowerCase())
+        }
+      }
+      let anySynced = false
+      for (const wanted of intents) {
+        const matched = matchInstalledBotForIntent(wanted, installed, existingLinkedFolders)
+        if (!matched) continue
+        const ok = await applySingleBotIntent(wanted, matched)
+        if (ok) anySynced = true
+      }
+      return anySynced
+    })().finally(() => {
+      inFlightIntentSync = null
+    })
+    return inFlightIntentSync
+  }
+
+  function startBotsIntentWatcher(): void {
+    if (!activeCaptainWatchTimer) {
+      activeCaptainWatchTimer = setInterval(() => {
+        if (disposed) return
+        void tryAutoSyncPendingIntents()
+      }, 1500)
+      activeCaptainWatchTimer.unref?.()
+    }
+    if (!activeBotsFsWatcher) {
+      const botsDir = orcaBotsRoot()
+      if (existsSync(botsDir)) {
+        try {
+          activeBotsFsWatcher = watch(botsDir, () => {
+            if (!disposed) void tryAutoSyncPendingIntents()
+          })
+          activeBotsFsWatcher.on('error', () => {
+            // Keep polling fallback active.
+          })
+        } catch {
+          // Polling interval still covers ~/.orca/bots.
+        }
+      }
+    }
   }
 
   orca.panels.handle('packs.createProjectBot', async (req) => handleSyncOrCreateBot(req))
@@ -2006,7 +2134,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const cleanProject = req.projectName.trim()
     if (!cleanProject) throw new Error('Select a project first.')
     const botName = req.botName.trim() || `Captain (${cleanProject})`
-    pendingCaptain = {
+    registerPendingBotIntent({
       botName,
       templateSlug: req.templateSlug || 'captain',
       projectName: cleanProject,
@@ -2018,11 +2146,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       ...(req.maxParallelWorkers ? { maxParallelWorkers: req.maxParallelWorkers } : {}),
       skills: req.skills,
       automations: req.automations,
-      soul: req.soul,
-      createdAt: Date.now()
-    }
+      soul: req.soul
+    })
+    startBotsIntentWatcher()
     // If a matching bot already exists, sync it immediately with zero extra steps.
-    const syncedNow = await tryAutoSyncPendingCaptain()
+    const syncedNow = await tryAutoSyncPendingIntents()
     if (syncedNow) {
       return {
         snapshot: buildSnapshot(),
@@ -2031,16 +2159,6 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         message: `Synced existing Captain "${botName}" for ${cleanProject}.`
       }
     }
-    // Otherwise watch ~/.orca/bots every 2s so the moment JJ creates it in Orca's New bot dialog, it syncs automatically.
-    stopCaptainWatcher()
-    activeCaptainWatchTimer = setInterval(() => {
-      if (disposed || !pendingCaptain) {
-        stopCaptainWatcher()
-        return
-      }
-      void tryAutoSyncPendingCaptain()
-    }, 2000)
-    activeCaptainWatchTimer.unref?.()
     publishSnapshot()
     return {
       snapshot: buildSnapshot(),
@@ -2050,10 +2168,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   })
   orca.panels.handle('packs.cancelPendingCaptain', () => {
+    clearAllPendingBotIntents()
     pendingCaptain = null
-    stopCaptainWatcher()
     publishSnapshot()
     return buildSnapshot()
+  })
+  orca.panels.handle('packs.applyPendingBotIntents', async () => {
+    const synced = await tryAutoSyncPendingIntents()
+    return { synced, snapshot: buildSnapshot() }
   })
   orca.panels.handle('packs.workspaceRecords', (req) => ({
     host: hostname(),
@@ -2222,10 +2344,28 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return { launched: true, ...launched }
   })
 
+  // Install agy CLI-Proxy shim + orca-pack-bot CLI helper on PATH.
+  try {
+    const shimRes = ensureAgyShim()
+    const cliRes = ensureBotCli()
+    if (shimRes.writtenFiles.length > 0 || shimRes.updatedProfiles.length > 0 || cliRes.writtenFiles.length > 0) {
+      orca.log(
+        `Provisioned ~/.orca-packs/bin shims (${[...shimRes.writtenFiles, ...cliRes.writtenFiles].map((f) => basename(f)).join(', ') || 'up to date'})` +
+          (shimRes.updatedProfiles.length > 0 ? `, updated PATH in ${shimRes.updatedProfiles.join(', ')}` : '')
+      )
+    }
+  } catch (error) {
+    orca.log(`Failed to provision agy/bot shims: ${error instanceof Error ? error.message : String(error)}`)
+  }
+
   // Background warmup (never blocks activate) + periodic multi-device sync + slow Fleet safety refresh.
+  startBotsIntentWatcher()
   void refreshWorkspaces()
   void syncConfiguredPacks().then(() => {
-    if (!disposed) void refreshFleetSnapshot()
+    if (!disposed) {
+      void tryAutoSyncPendingIntents()
+      void refreshFleetSnapshot()
+    }
   })
   activePeriodicTimer = setInterval(() => {
     if (disposed) return
