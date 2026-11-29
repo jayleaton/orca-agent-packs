@@ -2720,7 +2720,11 @@ export default function Panel() {
               {data.packBotOnboarding.installed && data.packBotOnboarding.installedBot ? (
                 <Card
                   title={`Pack Bot installed (${data.packBotOnboarding.installedBot.name})`}
-                  description={`~/.orca/bots/${data.packBotOnboarding.installedBot.folder}`}
+                  description={
+                    data.packBotOnboarding.installedBot.linkedHost
+                      ? `Running on ${data.packBotOnboarding.installedBot.linkedHost} (paired)`
+                      : `~/.orca/bots/${data.packBotOnboarding.installedBot.folder}`
+                  }
                 >
                   <Stack gap="xs">
                     <Row gap="xs" wrap>
