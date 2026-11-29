@@ -18,6 +18,14 @@ const execFileAsync = promisify(execFile)
 
 export const PACK_META_FILENAME = '.orca-pack.json'
 
+export interface BotProjectLinkRecord {
+  projectName: string
+  repoPath?: string
+  host?: string
+  botName?: string
+  templateSlug?: string
+}
+
 export interface PackMeta {
   upstreamUrl?: string
   updatePolicy: UpstreamUpdatePolicy
@@ -25,6 +33,7 @@ export interface PackMeta {
   pinnedBots: string[]
   lastUpstreamSha?: string
   skippedUpstreamSha?: string
+  botProjectLinks?: Record<string, BotProjectLinkRecord>
 }
 
 const DEFAULT_PACK_META: PackMeta = {
@@ -89,6 +98,10 @@ export function readPackMeta(packDir: string, packSlug: string, home = homedir()
     typeof merged.upstreamUrl === 'string' && merged.upstreamUrl.trim()
       ? normalizePackGitUrl(merged.upstreamUrl)
       : undefined
+  const botProjectLinks =
+    merged.botProjectLinks && typeof merged.botProjectLinks === 'object' && !Array.isArray(merged.botProjectLinks)
+      ? merged.botProjectLinks
+      : undefined
   return {
     ...(upstreamUrl ? { upstreamUrl } : {}),
     updatePolicy: normalizePolicy(merged.updatePolicy ?? DEFAULT_PACK_META.updatePolicy),
@@ -99,7 +112,8 @@ export function readPackMeta(packDir: string, packSlug: string, home = homedir()
       : {}),
     ...(typeof merged.skippedUpstreamSha === 'string' && merged.skippedUpstreamSha.trim()
       ? { skippedUpstreamSha: merged.skippedUpstreamSha.trim() }
-      : {})
+      : {}),
+    ...(botProjectLinks && Object.keys(botProjectLinks).length > 0 ? { botProjectLinks } : {})
   }
 }
 
@@ -111,6 +125,9 @@ export function serializePackMeta(meta: PackMeta): string {
   clean.pinnedBots = normalizeSlugList(meta.pinnedBots)
   if (meta.lastUpstreamSha) clean.lastUpstreamSha = meta.lastUpstreamSha
   if (meta.skippedUpstreamSha) clean.skippedUpstreamSha = meta.skippedUpstreamSha
+  if (meta.botProjectLinks && Object.keys(meta.botProjectLinks).length > 0) {
+    clean.botProjectLinks = meta.botProjectLinks
+  }
   return `${JSON.stringify(clean, null, 2)}\n`
 }
 

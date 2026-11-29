@@ -41,6 +41,13 @@ import {
   observeClaudeSessionApiParams,
   recordWorkspaceEntry
 } from './workspace-records'
+import {
+  collectFleetSnapshot,
+  formatFleetStatusBar,
+  openFleetWorkerThread,
+  parseRemotePluginLogs,
+  resolveFleetGate
+} from './fleet-collector'
 
 function posixScript(command: string): string {
   const b64 = /FromBase64String\('([A-Za-z0-9+/=]+)'\)/.exec(command)?.[1]
@@ -1097,6 +1104,330 @@ test('queues offline agent and skill edits as pending sync and retries automatic
     assert.equal(listPendingOverrides('my-pack', homeDir).length, 0)
     assert.ok(existsSync(join(cloneDir, 'agents', 'cody', 'agent.md')))
     assert.ok(existsSync(join(cloneDir, 'skills', 'review-pr', 'SKILL.md')))
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('collects Fleet snapshot across hosts, parses remote records & drift, formats status bar, opens threads, and resolves gates', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'orca-agent-packs-fleet-'))
+  try {
+    const homeDir = join(root, 'home')
+    recordWorkspaceEntry(
+      {
+        workspaceName: 'cody-fleet-1',
+        workspacePath: '/ws/cody-fleet-1',
+        host: 'Studio-01',
+        mode: 'chat-provision',
+        agentSlug: 'cody',
+        agentName: 'Cody',
+        packSlug: 'jayleaton-agent-pack',
+        harness: 'antigravity',
+        requestedModel: 'gemini-4-neon',
+        requestedEffort: 'high',
+        skillsDir: '.agents/skills',
+        skills: ['diagnose'],
+        envVarsConfigured: []
+      },
+      homeDir
+    )
+
+    const remoteLogs = [
+      { line: 'Synced pack jayleaton-agent-pack (deadbee): 6 agents, 1 bots, 15 skills' },
+      {
+        line: `[agent-packs:record] ${JSON.stringify({
+          workspace: 'doug-fleet-pc',
+          workspacePath: 'C:/ws/doug-fleet-pc',
+          host: 'desktop-pc',
+          mode: 'chat-provision',
+          agent: 'doug',
+          harness: 'claude',
+          observedModel: 'claude-opus-5-5',
+          observedEffort: 'medium',
+          observedSource: 'claude-jsonl:s1.jsonl',
+          skillsDir: '.claude/skills',
+          skills: ['github-git'],
+          envVarsConfigured: ['AGENT_PACK_AGENT'],
+          updatedAt: '2026-11-29T05:30:00Z'
+        })}`
+      }
+    ]
+    const parsedRemote = parseRemotePluginLogs(remoteLogs)
+    assert.equal(parsedRemote.packCommits.get('jayleaton-agent-pack'), 'deadbee')
+    assert.equal(parsedRemote.records[0]?.observedEffort, 'medium')
+
+    const nowMs = Date.now()
+    const cliCalls: string[][] = []
+    const mockOrca = async (args: string[]): Promise<string> => {
+      cliCalls.push(args)
+      if (args[0] === 'bot' && args[1] === 'list') {
+        return JSON.stringify({ ok: true, result: { bots: [{ id: 'bot-1', name: 'Orca', agent: 'claude' }] } })
+      }
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+        return JSON.stringify({
+          ok: true,
+          result: {
+            items: [
+              {
+                uid: 'item-uid-2',
+                number: 2,
+                title: 'Fleet proof',
+                status: 'needs_you',
+                question: { eventId: 'e5', text: 'Keep threads open?' },
+                wait: null,
+                links: [
+                  {
+                    kind: 'dispatch',
+                    ref: 'ctx_local1',
+                    title: 'Worker cody-fleet-1',
+                    state: 'working',
+                    host: null,
+                    startedAt: nowMs - 45_000,
+                    settledAt: null
+                  },
+                  {
+                    kind: 'dispatch',
+                    ref: 'ctx_pc1',
+                    title: 'Worker doug-fleet-pc',
+                    state: 'working',
+                    host: 'desktop-pc',
+                    startedAt: nowMs - 30_000,
+                    settledAt: null
+                  }
+                ],
+                createdAt: nowMs - 60_000,
+                updatedAt: nowMs - 5_000,
+                closedAt: null
+              }
+            ]
+          }
+        })
+      }
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'show') {
+        return JSON.stringify({
+          ok: true,
+          result: {
+            events: [
+              {
+                id: 'e5',
+                kind: 'commented',
+                data: {
+                  ask: {
+                    context: 'All workers verified.',
+                    questions: [
+                      {
+                        prompt: 'Keep threads open?',
+                        options: [{ label: 'Keep open' }, { label: 'Clean up' }],
+                        recommended: 0
+                      }
+                    ]
+                  }
+                }
+              }
+            ]
+          }
+        })
+      }
+      if (args[0] === 'orchestration' && args[1] === 'worker-list') {
+        return JSON.stringify({
+          ok: true,
+          result: {
+            workers: [
+              {
+                dispatchId: 'ctx_local1',
+                state: 'running',
+                liveness: 'live',
+                terminal: 'structworker_1',
+                terminalState: 'active',
+                workspace: 'repo::/ws/cody-fleet-1',
+                host: 'local'
+              },
+              {
+                dispatchId: 'ctx_pc1',
+                state: 'running',
+                host: 'desktop-pc'
+              }
+            ]
+          }
+        })
+      }
+      if (args[0] === 'environment' && args[1] === 'list') {
+        return JSON.stringify({ ok: true, result: { environments: [{ id: 'env-1', name: 'desktop-pc' }] } })
+      }
+      if (args[0] === 'status' && args.includes('desktop-pc')) {
+        return JSON.stringify({
+          ok: true,
+          result: { app: { running: true, desktopWindowStatus: 'available' }, runtime: { reachable: true } }
+        })
+      }
+      if (args[0] === 'status') {
+        return JSON.stringify({
+          ok: true,
+          result: { app: { running: true, desktopWindowStatus: 'available' }, runtime: { reachable: true } }
+        })
+      }
+      if (args[0] === 'plugin' && args[1] === 'logs') {
+        return JSON.stringify({ ok: true, result: { lines: remoteLogs } })
+      }
+      if (args[0] === 'orchestration' && args[1] === 'gate-resolve') {
+        return JSON.stringify({ ok: true })
+      }
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'comment') {
+        return JSON.stringify({ ok: true })
+      }
+      return '{}'
+    }
+
+    const fleet = await collectFleetSnapshot({
+      packs: [
+        {
+          slug: 'jayleaton-agent-pack',
+          url: 'https://github.com/jayleaton/agent-pack.git',
+          role: 'mine',
+          canPush: true,
+          status: 'ready',
+          commitSha: '8e35e9e',
+          agentCount: 2,
+          botCount: 1,
+          skillCount: 1,
+          skills: ['diagnose'],
+          hasLocalChanges: false,
+          pendingSyncCount: 0,
+          updatePolicy: 'notify',
+          pinnedAgents: [],
+          pinnedBots: [],
+          upstreamUpdates: []
+        }
+      ],
+      agents: [
+        {
+          slug: 'cody',
+          name: 'Cody',
+          description: '',
+          harness: 'antigravity',
+          model: 'gemini-4-neon',
+          effort: 'high',
+          fallbacks: [],
+          skills: [],
+          mcp: {},
+          mcpServers: [],
+          packSlug: 'jayleaton-agent-pack',
+          packUrl: '',
+          instructions: '',
+          instructionsPreview: '',
+          hasLocalChanges: false
+        },
+        {
+          slug: 'doug',
+          name: 'Doug',
+          description: '',
+          harness: 'claude',
+          model: 'claude-opus-5-5',
+          effort: 'medium',
+          fallbacks: [],
+          skills: [],
+          mcp: {},
+          mcpServers: [],
+          packSlug: 'jayleaton-agent-pack',
+          packUrl: '',
+          instructions: '',
+          instructionsPreview: '',
+          hasLocalChanges: false
+        }
+      ],
+      packBots: [],
+      installedBots: [
+        {
+          id: 'bot-1',
+          name: 'Orca',
+          folder: 'captain-orca-agent-packs',
+          folderPath: '/bots/captain',
+          agent: 'claude',
+          soulPreview: '',
+          syncedProject: 'orca-agent-packs'
+        }
+      ],
+      workspaces: [
+        {
+          id: 'repo::/ws/cody-fleet-1',
+          kind: 'worktree',
+          name: 'cody-fleet-1',
+          path: '/ws/cody-fleet-1',
+          branch: 'cody-fleet-1',
+          hostId: 'local'
+        },
+        {
+          id: 'repo::C:/ws/doug-fleet-pc',
+          kind: 'worktree',
+          name: 'doug-fleet-pc',
+          path: 'C:/ws/doug-fleet-pc',
+          branch: 'doug-fleet-pc',
+          hostId: 'runtime:env-1'
+        }
+      ],
+      summaryPopoverOpen: false,
+      localHostName: 'Studio-01',
+      nowMs,
+      home: homeDir,
+      runOrca: mockOrca,
+      checkLocalListen: async () => ({ localhostOnly: false, summary: '*:6768 (LAN)' })
+    })
+
+    assert.equal(fleet.counts.running, 2)
+    assert.equal(fleet.counts.needsYou, 1)
+    assert.equal(fleet.bots.length, 1)
+    assert.equal(fleet.bots[0]?.activeWorkers, 2)
+    assert.equal(fleet.bots[0]?.items[0]?.gate?.prompt, 'Keep threads open?')
+    assert.deepEqual(
+      fleet.bots[0]?.items[0]?.gate?.options.map((o) => o.label),
+      ['Keep open', 'Clean up']
+    )
+    const pcWorker = fleet.bots[0]?.items[0]?.workers.find((w) => w.host === 'desktop-pc')
+    assert.equal(pcWorker?.model, 'claude-opus-5-5')
+    assert.equal(pcWorker?.effort, 'medium')
+    assert.equal(fleet.packDrifts[0]?.drifted, true)
+
+    const sb = formatFleetStatusBar(fleet)
+    assert.ok(sb.text.includes('● 2'))
+    assert.ok(sb.text.includes('1 need you'))
+    assert.equal(sb.tone, 'danger')
+
+    // Clicking a desktop-pc worker opens its workspace via workspace.open.
+    let openedId = ''
+    const openRes = await openFleetWorkerThread({
+      req: { worktreeName: 'doug-fleet-pc', environment: 'desktop-pc' },
+      workspaces: [
+        {
+          id: 'repo::C:/ws/doug-fleet-pc',
+          kind: 'worktree',
+          name: 'doug-fleet-pc',
+          path: 'C:/ws/doug-fleet-pc',
+          branch: 'doug-fleet-pc',
+          hostId: 'runtime:env-1'
+        }
+      ],
+      openWorkspace: async (id) => {
+        openedId = id
+        return { opened: true }
+      }
+    })
+    assert.equal(openRes.opened, true)
+    assert.equal(openedId, 'repo::C:/ws/doug-fleet-pc')
+
+    // Answering both bot-item and orchestration gates invokes the right Orca CLI command.
+    const itemAns = await resolveFleetGate({
+      req: { source: 'bot-item', itemNumber: 2, answer: 'Keep open' },
+      runOrca: mockOrca
+    })
+    assert.equal(itemAns.resolved, true)
+    assert.ok(cliCalls.some((c) => c[0] === 'bot' && c[1] === 'item' && c[2] === 'comment' && c[3] === '2'))
+
+    const gateAns = await resolveFleetGate({
+      req: { source: 'orchestration-gate', gateId: 'gate_1', answer: 'Yes' },
+      runOrca: mockOrca
+    })
+    assert.equal(gateAns.resolved, true)
+    assert.ok(cliCalls.some((c) => c[0] === 'orchestration' && c[1] === 'gate-resolve' && c[3] === 'gate_1'))
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
