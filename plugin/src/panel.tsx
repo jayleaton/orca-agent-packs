@@ -32,7 +32,9 @@ import type {
   McpServerSpec,
   PackAgentSummary,
   PackBotSummary,
-  PacksSnapshot
+  PacksSnapshot,
+  PackSummary,
+  UpstreamUpdatePolicy
 } from './protocol'
 
 const EMPTY_SNAPSHOT: PacksSnapshot = {
@@ -46,6 +48,12 @@ const EMPTY_SNAPSHOT: PacksSnapshot = {
   selectedAgentSlug: null,
   activeWorkspace: null
 }
+
+const UPDATE_POLICY_OPTIONS: { value: UpstreamUpdatePolicy; label: string }[] = [
+  { value: 'notify', label: 'Notify (review diff & Accept / Skip)' },
+  { value: 'auto', label: 'Auto-merge unpinned updates' },
+  { value: 'off', label: 'Off (ignore upstream updates)' }
+]
 
 const HARNESS_OPTIONS = [
   { value: 'antigravity', label: 'Antigravity (agy)' },
@@ -100,6 +108,13 @@ interface BotEditorDraft {
   hasLocalChanges: boolean
 }
 
+interface SkillEditorDraft {
+  packSlug: string
+  slug: string
+  description: string
+  content: string
+}
+
 const snapshot = atom<PacksSnapshot>('packs-snapshot', EMPTY_SNAPSHOT)
 const loading = atom(true)
 const activeTab = atom<'agents' | 'bots' | 'packs'>('active-tab', 'agents')
@@ -109,12 +124,26 @@ const newPackUrl = atom('new-pack-url', '')
 const busyAction = atom<string | null>(null)
 const editorDraft = atom<AgentEditorDraft | null>(null)
 const botEditorDraft = atom<BotEditorDraft | null>(null)
+const skillEditorDraft = atom<SkillEditorDraft | null>(null)
 const savingEditor = atom(false)
 const notice = atom<{
   tone: 'success' | 'warning' | 'danger' | 'neutral'
   title?: string
   text: string
 } | null>(null)
+
+function formatSyncTime(ts?: number): string {
+  if (!ts) return 'never'
+  try {
+    return new Date(ts).toLocaleTimeString([], {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit'
+    })
+  } catch {
+    return new Date(ts).toISOString()
+  }
+}
 
 function slugifyClient(value: string): string {
   return value
@@ -126,7 +155,7 @@ function slugifyClient(value: string): string {
 
 async function loadState(): Promise<void> {
   try {
-    const next = await plugin.request('packs.state')
+    const next = await plugin.request('packs.panelOpened').catch(() => plugin.request('packs.state'))
     set(snapshot, next)
   } catch (error) {
     set(notice, {
@@ -136,6 +165,197 @@ async function loadState(): Promise<void> {
     })
   } finally {
     set(loading, false)
+  }
+}
+
+async function makePackMineAction(pack: PackSummary): Promise<void> {
+  set(busyAction, `mine:${pack.slug}`)
+  set(notice, null)
+  try {
+    const res = await plugin.request('packs.makeItMine', { packSlug: pack.slug })
+    set(snapshot, res.snapshot)
+    set(notice, {
+      tone: 'success',
+      title: 'Created your private pack',
+      text: res.message
+    })
+  } catch (error) {
+    set(notice, {
+      tone: 'danger',
+      title: 'Make it mine failed',
+      text: error instanceof Error ? error.message : String(error)
+    })
+  } finally {
+    set(busyAction, null)
+  }
+}
+
+async function setPackUpdatePolicy(packSlug: string, updatePolicy: UpstreamUpdatePolicy): Promise<void> {
+  set(busyAction, `policy:${packSlug}`)
+  set(notice, null)
+  try {
+    const next = await plugin.request('packs.setUpdatePolicy', { packSlug, updatePolicy })
+    set(snapshot, next)
+    set(notice, {
+      tone: 'success',
+      title: 'Update policy saved',
+      text: `Upstream updates for ${packSlug} set to "${updatePolicy}".`
+    })
+  } catch (error) {
+    set(notice, {
+      tone: 'danger',
+      title: 'Policy update failed',
+      text: error instanceof Error ? error.message : String(error)
+    })
+  } finally {
+    set(busyAction, null)
+  }
+}
+
+async function toggleItemPin(
+  packSlug: string,
+  kind: 'agent' | 'bot',
+  slug: string,
+  pinned: boolean
+): Promise<void> {
+  set(busyAction, `pin:${kind}:${slug}`)
+  set(notice, null)
+  try {
+    const next = await plugin.request('packs.togglePin', { packSlug, kind, slug, pinned })
+    set(snapshot, next)
+    set(notice, {
+      tone: 'neutral',
+      title: pinned ? 'Pinned (Keep mine)' : 'Unpinned',
+      text: pinned
+        ? `"${slug}" will be skipped during upstream merges.`
+        : `"${slug}" can now receive upstream updates.`
+    })
+  } catch (error) {
+    set(notice, {
+      tone: 'danger',
+      title: 'Pin failed',
+      text: error instanceof Error ? error.message : String(error)
+    })
+  } finally {
+    set(busyAction, null)
+  }
+}
+
+async function acceptUpstreamAction(
+  packSlug: string,
+  opts?: { paths?: string[]; conflictResolution?: 'keep-mine' | 'use-upstream' }
+): Promise<void> {
+  set(busyAction, `accept:${packSlug}`)
+  set(notice, null)
+  try {
+    const res = await plugin.request('packs.acceptUpstreamUpdates', {
+      packSlug,
+      ...(opts?.paths ? { paths: opts.paths } : {}),
+      ...(opts?.conflictResolution ? { conflictResolution: opts.conflictResolution } : {})
+    })
+    set(snapshot, res.snapshot)
+    set(notice, {
+      tone: res.conflictsRemaining.length > 0 ? 'warning' : res.pushed ? 'success' : 'warning',
+      title: res.conflictsRemaining.length > 0 ? 'Conflicts need resolution' : 'Upstream updates applied',
+      text: res.message
+    })
+  } catch (error) {
+    set(notice, {
+      tone: 'danger',
+      title: 'Accept failed',
+      text: error instanceof Error ? error.message : String(error)
+    })
+  } finally {
+    set(busyAction, null)
+  }
+}
+
+async function skipUpstreamAction(packSlug: string): Promise<void> {
+  set(busyAction, `skip:${packSlug}`)
+  set(notice, null)
+  try {
+    const next = await plugin.request('packs.skipUpstreamUpdates', { packSlug })
+    set(snapshot, next)
+    set(notice, {
+      tone: 'neutral',
+      title: 'Upstream update skipped',
+      text: `Skipped current upstream changes for ${packSlug}.`
+    })
+  } catch (error) {
+    set(notice, {
+      tone: 'danger',
+      title: 'Skip failed',
+      text: error instanceof Error ? error.message : String(error)
+    })
+  } finally {
+    set(busyAction, null)
+  }
+}
+
+async function retryPendingSyncAction(packSlug: string): Promise<void> {
+  set(busyAction, `retry:${packSlug}`)
+  set(notice, null)
+  try {
+    const res = await plugin.request('packs.retryPendingSync', { packSlug })
+    set(snapshot, res.snapshot)
+    set(notice, {
+      tone: res.pushed ? 'success' : 'warning',
+      title: res.pushed ? 'Pending edits synced' : 'Still pending sync',
+      text: res.message
+    })
+  } catch (error) {
+    set(notice, {
+      tone: 'danger',
+      title: 'Retry failed',
+      text: error instanceof Error ? error.message : String(error)
+    })
+  } finally {
+    set(busyAction, null)
+  }
+}
+
+function openCreateSkill(packSlug: string): void {
+  set(activeTab, 'packs')
+  set(skillEditorDraft, {
+    packSlug,
+    slug: '',
+    description: '',
+    content: ''
+  })
+}
+
+async function saveSkillDraft(): Promise<void> {
+  const draft = read(skillEditorDraft)
+  if (!draft) return
+  const slug = slugifyClient(draft.slug)
+  if (!slug) {
+    set(notice, { tone: 'danger', title: 'Missing skill name', text: 'Enter a skill slug (e.g. code-review).' })
+    return
+  }
+  set(savingEditor, true)
+  set(notice, null)
+  try {
+    const res = await plugin.request('packs.saveSkill', {
+      packSlug: draft.packSlug,
+      slug,
+      description: draft.description.trim(),
+      content: draft.content
+    })
+    set(snapshot, res.snapshot)
+    set(skillEditorDraft, null)
+    set(notice, {
+      tone: res.pushed ? 'success' : 'warning',
+      title: res.pushed ? 'Skill saved & pushed' : 'Skill saved pending sync',
+      text: res.message
+    })
+  } catch (error) {
+    set(notice, {
+      tone: 'danger',
+      title: 'Save skill failed',
+      text: error instanceof Error ? error.message : String(error)
+    })
+  } finally {
+    set(savingEditor, false)
   }
 }
 
@@ -401,7 +621,7 @@ async function saveEditorDraft(): Promise<void> {
     set(editorDraft, null)
     set(notice, {
       tone: res.pushed ? 'success' : 'warning',
-      title: res.pushed ? 'Saved to pack repo' : 'Saved as local override',
+      title: res.pushed ? 'Saved to pack repo' : 'Saved pending sync',
       text: res.message
     })
   } catch (error) {
@@ -568,7 +788,7 @@ async function saveBotDraft(): Promise<void> {
     set(botEditorDraft, null)
     set(notice, {
       tone: res.pushed ? 'success' : 'warning',
-      title: res.pushed ? 'Saved bot to pack repo' : 'Saved bot as local override',
+      title: res.pushed ? 'Saved bot to pack repo' : 'Saved bot pending sync',
       text: res.message
     })
   } catch (error) {
@@ -999,14 +1219,17 @@ function BotEditor({
 function AgentCard({
   agent,
   busy,
-  hasWorkspace
+  hasWorkspace,
+  hasUpstream
 }: {
   agent: PackAgentSummary
   busy: string | null
   hasWorkspace: boolean
+  hasUpstream: boolean
 }) {
   const isRunning = busy === `run:${agent.slug}`
   const isApplying = busy === `apply:${agent.slug}`
+  const isPinning = busy === `pin:agent:${agent.slug}`
   const metaItems = [
     { label: 'Harness', value: agent.harness, code: true },
     ...(agent.model ? [{ label: 'Model', value: agent.model, code: true }] : []),
@@ -1032,7 +1255,8 @@ function AgentCard({
           {agent.mcpServers.length > 0 ? (
             <Badge tone="neutral">{agent.mcpServers.length} MCP</Badge>
           ) : null}
-          {agent.hasLocalChanges ? <Badge tone="warning">local changes</Badge> : null}
+          {agent.pinned ? <Badge tone="accent">Keep mine</Badge> : null}
+          {agent.hasLocalChanges ? <Badge tone="warning">pending sync</Badge> : null}
         </Row>
 
         <Row gap="xs" wrap>
@@ -1068,6 +1292,18 @@ function AgentCard({
           >
             Duplicate
           </Button>
+          {hasUpstream ? (
+            <Button
+              variant={agent.pinned ? 'outline' : 'ghost'}
+              icon="flag"
+              disabled={Boolean(busy)}
+              onPress={() =>
+                void toggleItemPin(agent.packSlug, 'agent', agent.slug, !agent.pinned)
+              }
+            >
+              {isPinning ? 'Saving…' : agent.pinned ? 'Pinned (Keep mine)' : 'Keep mine'}
+            </Button>
+          ) : null}
         </Row>
 
         <Collapsible title="Details & instructions">
@@ -1092,14 +1328,17 @@ function AgentCard({
 function BotCard({
   bot,
   busy,
-  projectName
+  projectName,
+  hasUpstream
 }: {
   bot: PackBotSummary
   busy: string | null
   projectName?: string
+  hasUpstream: boolean
 }) {
   const isCreating = busy === `bot-create:${bot.slug}`
   const isSyncing = busy === `bot-sync:${bot.slug}`
+  const isPinning = busy === `pin:bot:${bot.slug}`
   const metaItems = [
     { label: 'Harness', value: bot.harness, code: true },
     ...(bot.model ? [{ label: 'Model', value: bot.model, code: true }] : []),
@@ -1125,7 +1364,8 @@ function BotCard({
           {bot.automations.length > 0 ? (
             <Badge tone="neutral">{bot.automations.length} automations</Badge>
           ) : null}
-          {bot.hasLocalChanges ? <Badge tone="warning">local changes</Badge> : null}
+          {bot.pinned ? <Badge tone="accent">Keep mine</Badge> : null}
+          {bot.hasLocalChanges ? <Badge tone="warning">pending sync</Badge> : null}
         </Row>
 
         <Row gap="xs" wrap>
@@ -1165,6 +1405,16 @@ function BotCard({
           >
             Duplicate
           </Button>
+          {hasUpstream ? (
+            <Button
+              variant={bot.pinned ? 'outline' : 'ghost'}
+              icon="flag"
+              disabled={Boolean(busy)}
+              onPress={() => void toggleItemPin(bot.packSlug, 'bot', bot.slug, !bot.pinned)}
+            >
+              {isPinning ? 'Saving…' : bot.pinned ? 'Pinned (Keep mine)' : 'Keep mine'}
+            </Button>
+          ) : null}
         </Row>
 
         <Collapsible title="SOUL.md & settings">
@@ -1186,6 +1436,58 @@ function BotCard({
   )
 }
 
+function SkillEditor({ draft, saving }: { draft: SkillEditorDraft; saving: boolean }) {
+  return (
+    <Card
+      title={`New skill in ${draft.packSlug}`}
+      description="Creates skills/<slug>/SKILL.md and pushes to your pack so all devices get it."
+    >
+      <Stack gap="sm">
+        <Input
+          label="Skill slug"
+          placeholder="e.g. code-review"
+          value={draft.slug}
+          disabled={saving}
+          onChange={(value) => set(skillEditorDraft, { ...draft, slug: value })}
+        />
+        <Input
+          label="Description (optional)"
+          placeholder="Short description for SKILL.md frontmatter"
+          value={draft.description}
+          disabled={saving}
+          onChange={(value) => set(skillEditorDraft, { ...draft, description: value })}
+        />
+        <Textarea
+          label="SKILL.md content"
+          placeholder="Skill instructions..."
+          rows={8}
+          value={draft.content}
+          disabled={saving}
+          onChange={(value) => set(skillEditorDraft, { ...draft, content: value })}
+        />
+        <Row gap="xs">
+          <Button
+            variant="solid"
+            icon="check"
+            disabled={saving}
+            onPress={() => void saveSkillDraft()}
+          >
+            {saving ? 'Saving…' : 'Save & push skill'}
+          </Button>
+          <Button
+            variant="ghost"
+            icon="close"
+            disabled={saving}
+            onPress={() => set(skillEditorDraft, null)}
+          >
+            Cancel
+          </Button>
+        </Row>
+      </Stack>
+    </Card>
+  )
+}
+
 export default function Panel() {
   const data = read(snapshot)
   const isLoading = read(loading)
@@ -1195,7 +1497,9 @@ export default function Panel() {
   const currentBusy = read(busyAction)
   const draft = read(editorDraft)
   const bDraft = read(botEditorDraft)
+  const sDraft = read(skillEditorDraft)
   const isSaving = read(savingEditor)
+  const packBySlug = new Map(data.packs.map((p) => [p.slug, p]))
 
   const syncErrors = data.packs.filter((p) => p.status === 'error' && p.error)
   const filteredAgents = query
@@ -1320,6 +1624,7 @@ export default function Panel() {
                           agent={agent}
                           busy={currentBusy}
                           hasWorkspace={Boolean(data.activeWorkspace)}
+                          hasUpstream={Boolean(packBySlug.get(agent.packSlug)?.upstreamUrl)}
                         />
                       ))}
                     </Stack>
@@ -1411,6 +1716,7 @@ export default function Panel() {
                           bot={bot}
                           busy={currentBusy}
                           projectName={data.activeWorkspace?.projectName}
+                          hasUpstream={Boolean(packBySlug.get(bot.packSlug)?.upstreamUrl)}
                         />
                       ))}
                     </Stack>
@@ -1474,9 +1780,11 @@ export default function Panel() {
 
           <Tab value="packs" label={`Packs (${data.packs.length})`} icon="package">
             <Stack gap="md">
+              {sDraft ? <SkillEditor draft={sDraft} saving={isSaving} /> : null}
+
               <Card
                 title="Add pack source"
-                description="Add a Git repository URL or GitHub owner/repo shorthand."
+                description="Add a Git repository URL or GitHub owner/repo shorthand. Templates you can't push to can be cloned as your private pack."
               >
                 <Stack gap="sm">
                   <Input
@@ -1510,62 +1818,282 @@ export default function Panel() {
                 />
               ) : (
                 <Stack gap="sm">
-                  {data.packs.map((pack) => (
-                    <Card key={pack.slug} title={pack.slug} description={pack.url}>
-                      <Stack gap="xs">
-                        <Row gap="xs" wrap>
-                          <Badge
-                            tone={
-                              pack.status === 'ready'
-                                ? 'success'
-                                : pack.status === 'error'
-                                  ? 'danger'
-                                  : 'warning'
-                            }
-                          >
-                            {pack.status}
-                          </Badge>
-                          <Badge tone="neutral">{pack.agentCount} agents</Badge>
-                          <Badge tone="neutral">{pack.botCount} bots</Badge>
-                          <Badge tone="neutral">{pack.skillCount} skills</Badge>
-                          {pack.hasLocalChanges ? (
-                            <Badge tone="warning">local changes</Badge>
+                  {data.packs.map((pack) => {
+                    const updates = pack.upstreamUpdates ?? []
+                    const actionableUpdates = updates.filter((u) => !u.pinned)
+                    const conflictingUpdates = actionableUpdates.filter((u) => u.hasConflict)
+                    const showUpdateBanner = updates.length > 0 && !pack.upstreamSkipped
+
+                    return (
+                      <Card key={pack.slug} title={pack.slug} description={pack.url}>
+                        <Stack gap="sm">
+                          <Row gap="xs" wrap>
+                            <Badge tone={pack.role === 'mine' ? 'accent' : 'warning'}>
+                              {pack.role === 'mine' ? 'My pack' : 'Upstream template'}
+                            </Badge>
+                            <Badge
+                              tone={
+                                pack.status === 'ready'
+                                  ? 'success'
+                                  : pack.status === 'error'
+                                    ? 'danger'
+                                    : 'warning'
+                              }
+                            >
+                              {pack.status}
+                            </Badge>
+                            {pack.commitSha ? <Badge tone="neutral">{pack.commitSha}</Badge> : null}
+                            <Badge tone="neutral">{pack.agentCount} agents</Badge>
+                            <Badge tone="neutral">{pack.botCount} bots</Badge>
+                            <Badge tone="neutral">{pack.skillCount} skills</Badge>
+                            {pack.pendingSyncCount > 0 ? (
+                              <Badge tone="warning">{pack.pendingSyncCount} pending sync</Badge>
+                            ) : null}
+                          </Row>
+
+                          <Text muted size="xs">
+                            Synced {formatSyncTime(pack.lastSyncedAt)}
+                            {pack.commitSha ? ` · commit ${pack.commitSha}` : ''}
+                            {pack.commitSubject ? ` — ${pack.commitSubject}` : ''}
+                          </Text>
+
+                          {pack.error ? (
+                            <Text tone="danger" size="xs">
+                              {pack.error}
+                            </Text>
                           ) : null}
-                        </Row>
-                        {pack.error ? (
-                          <Text tone="danger" size="xs">
-                            {pack.error}
-                          </Text>
-                        ) : null}
-                        {pack.recoveryNote ? (
-                          <Text tone="warning" size="xs">
-                            {pack.recoveryNote}
-                          </Text>
-                        ) : null}
-                        <Row gap="xs">
-                          <Button
-                            variant="outline"
-                            size="sm"
-                            icon="refresh"
-                            disabled={data.syncing || Boolean(currentBusy)}
-                            onPress={() => void syncPacks()}
-                          >
-                            Sync
-                          </Button>
-                          <Button
-                            variant="ghost"
-                            tone="danger"
-                            size="sm"
-                            icon="delete"
-                            disabled={Boolean(currentBusy)}
-                            onPress={() => void removePackSource(pack.url, pack.slug)}
-                          >
-                            {currentBusy === `rm:${pack.slug}` ? 'Removing…' : 'Remove'}
-                          </Button>
-                        </Row>
-                      </Stack>
-                    </Card>
-                  ))}
+                          {pack.recoveryNote ? (
+                            <Text tone="warning" size="xs">
+                              {pack.recoveryNote}
+                            </Text>
+                          ) : null}
+                          {pack.upstreamError ? (
+                            <Text tone="warning" size="xs">
+                              Upstream check: {pack.upstreamError}
+                            </Text>
+                          ) : null}
+
+                          {pack.pendingSyncCount > 0 ? (
+                            <Callout
+                              tone="warning"
+                              title={`${pack.pendingSyncCount} edit(s) pending sync`}
+                              icon="upload"
+                            >
+                              <Stack gap="xs">
+                                <Text size="xs">
+                                  Queued locally while offline/unpushable:{' '}
+                                  {(pack.pendingSyncItems ?? []).join(', ')}. Retries automatically on
+                                  next sync or launch.
+                                </Text>
+                                <Row gap="xs">
+                                  <Button
+                                    variant="outline"
+                                    size="sm"
+                                    icon="refresh"
+                                    disabled={Boolean(currentBusy)}
+                                    onPress={() => void retryPendingSyncAction(pack.slug)}
+                                  >
+                                    {currentBusy === `retry:${pack.slug}` ? 'Retrying…' : 'Retry sync now'}
+                                  </Button>
+                                </Row>
+                              </Stack>
+                            </Callout>
+                          ) : null}
+
+                          {!pack.canPush && !pack.upstreamUrl ? (
+                            <Callout
+                              tone="warning"
+                              title="Read-only template pack"
+                              icon="branch"
+                            >
+                              <Stack gap="xs">
+                                <Text size="xs">
+                                  Create a private copy under your GitHub account so edits sync across
+                                  all your devices and you can opt into upstream updates.
+                                </Text>
+                                <Row gap="xs">
+                                  <Button
+                                    variant="solid"
+                                    size="sm"
+                                    icon="branch"
+                                    disabled={Boolean(currentBusy)}
+                                    onPress={() => void makePackMineAction(pack)}
+                                  >
+                                    {currentBusy === `mine:${pack.slug}`
+                                      ? 'Creating private copy…'
+                                      : 'Make it mine'}
+                                  </Button>
+                                </Row>
+                              </Stack>
+                            </Callout>
+                          ) : null}
+
+                          {pack.upstreamUrl ? (
+                            <Stack gap="xs">
+                              <Text muted size="xs">
+                                Upstream template: <Code>{pack.upstreamUrl}</Code>
+                              </Text>
+                              <Select
+                                label="Upstream updates"
+                                value={pack.updatePolicy}
+                                disabled={Boolean(currentBusy)}
+                                options={UPDATE_POLICY_OPTIONS}
+                                onChange={(val) =>
+                                  void setPackUpdatePolicy(pack.slug, val as UpstreamUpdatePolicy)
+                                }
+                              />
+
+                              {showUpdateBanner ? (
+                                <Callout
+                                  tone={conflictingUpdates.length > 0 ? 'danger' : 'warning'}
+                                  title={`${updates.length} upstream update(s) available`}
+                                  icon="download"
+                                >
+                                  <Stack gap="xs">
+                                    <Text size="xs">
+                                      {actionableUpdates.length} mergeable
+                                      {updates.length - actionableUpdates.length > 0
+                                        ? `, ${updates.length - actionableUpdates.length} pinned (Keep mine)`
+                                        : ''}
+                                      {conflictingUpdates.length > 0
+                                        ? `, ${conflictingUpdates.length} conflict(s) need your choice`
+                                        : ''}
+                                      .
+                                    </Text>
+                                    <Row gap="xs" wrap>
+                                      <Button
+                                        variant="solid"
+                                        size="sm"
+                                        icon="check"
+                                        disabled={Boolean(currentBusy)}
+                                        onPress={() => void acceptUpstreamAction(pack.slug)}
+                                      >
+                                        {currentBusy === `accept:${pack.slug}`
+                                          ? 'Merging…'
+                                          : 'Accept'}
+                                      </Button>
+                                      <Button
+                                        variant="outline"
+                                        size="sm"
+                                        icon="close"
+                                        disabled={Boolean(currentBusy)}
+                                        onPress={() => void skipUpstreamAction(pack.slug)}
+                                      >
+                                        {currentBusy === `skip:${pack.slug}` ? 'Skipping…' : 'Skip'}
+                                      </Button>
+                                    </Row>
+                                    <Collapsible title={`View diff (${updates.length} file(s))`}>
+                                      <Stack gap="xs">
+                                        {updates.map((u) => (
+                                          <Card
+                                            key={u.path}
+                                            title={u.path}
+                                            description={`${u.status} · ${u.itemKind}${u.itemSlug ? `:${u.itemSlug}` : ''}`}
+                                          >
+                                            <Stack gap="xs">
+                                              <Row gap="xs" wrap>
+                                                <Badge tone="neutral">{u.status}</Badge>
+                                                {u.pinned ? (
+                                                  <Badge tone="accent">pinned (skipped)</Badge>
+                                                ) : null}
+                                                {u.hasConflict ? (
+                                                  <Badge tone="danger">conflict</Badge>
+                                                ) : null}
+                                              </Row>
+                                              {u.diff ? <Code block>{u.diff}</Code> : null}
+                                              {u.hasConflict && !u.pinned ? (
+                                                <Row gap="xs" wrap>
+                                                  <Button
+                                                    variant="outline"
+                                                    size="sm"
+                                                    disabled={Boolean(currentBusy)}
+                                                    onPress={() =>
+                                                      void acceptUpstreamAction(pack.slug, {
+                                                        paths: [u.path],
+                                                        conflictResolution: 'keep-mine'
+                                                      })
+                                                    }
+                                                  >
+                                                    Keep mine
+                                                  </Button>
+                                                  <Button
+                                                    variant="solid"
+                                                    tone="danger"
+                                                    size="sm"
+                                                    disabled={Boolean(currentBusy)}
+                                                    onPress={() =>
+                                                      void acceptUpstreamAction(pack.slug, {
+                                                        paths: [u.path],
+                                                        conflictResolution: 'use-upstream'
+                                                      })
+                                                    }
+                                                  >
+                                                    Use upstream
+                                                  </Button>
+                                                </Row>
+                                              ) : null}
+                                            </Stack>
+                                          </Card>
+                                        ))}
+                                      </Stack>
+                                    </Collapsible>
+                                  </Stack>
+                                </Callout>
+                              ) : pack.upstreamSkipped && updates.length > 0 ? (
+                                <Row gap="xs" align="center" wrap>
+                                  <Text muted size="xs">
+                                    Skipped {updates.length} upstream update(s) (
+                                    {pack.upstreamHeadSha?.slice(0, 7)}).
+                                  </Text>
+                                  <Button
+                                    variant="ghost"
+                                    size="sm"
+                                    disabled={Boolean(currentBusy)}
+                                    onPress={() => void acceptUpstreamAction(pack.slug)}
+                                  >
+                                    Accept anyway
+                                  </Button>
+                                </Row>
+                              ) : null}
+                            </Stack>
+                          ) : null}
+
+                          <Row gap="xs" wrap>
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              icon="refresh"
+                              disabled={data.syncing || Boolean(currentBusy)}
+                              onPress={() => void syncPacks()}
+                            >
+                              Sync
+                            </Button>
+                            {pack.canPush ? (
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                icon="add"
+                                disabled={Boolean(currentBusy) || isSaving}
+                                onPress={() => openCreateSkill(pack.slug)}
+                              >
+                                New skill
+                              </Button>
+                            ) : null}
+                            <Button
+                              variant="ghost"
+                              tone="danger"
+                              size="sm"
+                              icon="delete"
+                              disabled={Boolean(currentBusy)}
+                              onPress={() => void removePackSource(pack.url, pack.slug)}
+                            >
+                              {currentBusy === `rm:${pack.slug}` ? 'Removing…' : 'Remove'}
+                            </Button>
+                          </Row>
+                        </Stack>
+                      </Card>
+                    )
+                  })}
                 </Stack>
               )}
             </Stack>
