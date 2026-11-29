@@ -10,13 +10,20 @@ An Orca plugin that lets you define portable named agents, bot templates, skills
 ## Quick Start
 
 1. Install Orca (`>=1.4.248`) and enable **Plugins** (`orca plugin system on`). For orchestration workflows, enable **Orchestration** (Settings → Experimental → Orchestration).
-2. Install the `plugin/` folder (macOS, Linux, or Windows):
+2. Install the plugin (macOS, Linux, or Windows):
    ```sh
-   git clone <repo-url> ~/.orca-plugins/orca-agent-packs
-   orca plugin install ~/.orca-plugins/orca-agent-packs/plugin
+   orca plugin install jayleaton/orca-agent-packs
    # Re-run with the printed --approve <fingerprint> flag to grant capabilities
    ```
-   *(Or use `orca plugin dev load plugin/` from a working clone for live reloads.)*
+   This installs the latest tagged release (`vX.Y.Z`) as `jayleaton.agent-packs`.
+
+   **Development / local folder install:**
+   ```sh
+   git clone https://github.com/jayleaton/orca-agent-packs.git ~/.orca-plugins/orca-agent-packs
+   orca plugin dev load ~/.orca-plugins/orca-agent-packs/plugin   # live reloads while developing
+   # Or install from the local folder directly (plugin key: local.agent-packs):
+   orca plugin install ~/.orca-plugins/orca-agent-packs/plugin
+   ```
 3. Open the **Agent Packs** sidebar panel:
    - You immediately get the bundled **Starter Pack** (`Pack Bot`, `Captain`, `Coder`, `Reviewer`, `Researcher`, and starter skills) using standard harness defaults.
    - Click **Set up Pack Bot** on the onboarding prompt (and confirm once in Orca's **New bot** dialog) so Pack Bot can commission and verify per-project Captain bots when you ask (e.g. *"Captain for my-repo"*).
@@ -40,3 +47,14 @@ orca plugin validate plugin/
 orca plugin check plugin/
 orca plugin test plugin/
 ```
+
+## Cutting a Release
+
+`orca plugin install owner/repo` expects `orca-plugin.json` at the repository root, so releases are published from the `release` branch (`git subtree split --prefix=plugin`) and tagged `vX.Y.Z`:
+
+```sh
+git checkout main && git pull --ff-only origin main
+node scripts/release.mjs 0.1.1
+```
+
+The script validates a clean `main` checkout, bumps `"version"` in `plugin/orca-plugin.json` (if not already bumped), runs `orca plugin validate plugin/`, splits `plugin/` onto `release`, creates the annotated tag `vX.Y.Z` on `release`, and pushes both to `origin`. Use `--dry-run` to preview or `--no-push` to keep the release local.

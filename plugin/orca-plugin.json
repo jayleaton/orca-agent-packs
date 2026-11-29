@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "agent-packs",
   "name": "Agent Packs",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Define named agents, instructions, skills, and MCP servers as Git repository packs and run them in any Orca workspace on any host.",
   "license": "MIT",
   "repository": "https://github.com/jayleaton/orca-agent-packs",
