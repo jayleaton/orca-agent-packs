@@ -1377,11 +1377,33 @@ export default function Panel() {
                             <Stack gap="xs">
                               <Row gap="xs" wrap>
                                 <Badge tone="accent">{ib.agent}</Badge>
+                                {ib.syncedBotSlug ? (
+                                  <Badge tone="neutral">pack: {ib.syncedBotSlug}</Badge>
+                                ) : null}
+                                {ib.syncedProject ? (
+                                  <Badge tone="neutral">{ib.syncedProject}</Badge>
+                                ) : null}
                               </Row>
                               {ib.soulPreview ? (
                                 <Text muted size="xs">
                                   {ib.soulPreview}
                                 </Text>
+                              ) : null}
+                              {data.bots.length > 0 ? (
+                                <Row gap="xs" wrap>
+                                  {data.bots.map((packBot) => (
+                                    <Button
+                                      key={`${ib.id}:${packBot.slug}`}
+                                      variant="outline"
+                                      size="sm"
+                                      icon="refresh"
+                                      disabled={Boolean(currentBusy)}
+                                      onPress={() => void syncBotFromPack(packBot, ib.folder)}
+                                    >
+                                      Sync {packBot.name} here
+                                    </Button>
+                                  ))}
+                                </Row>
                               ) : null}
                             </Stack>
                           </Card>

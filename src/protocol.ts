@@ -60,6 +60,9 @@ export interface InstalledOrcaBotSummary {
   folderPath: string
   agent: string
   soulPreview: string
+  syncedBotSlug?: string
+  syncedPackSlug?: string
+  syncedProject?: string
 }
 
 export interface PackSummary {
@@ -139,6 +142,7 @@ export interface SyncBotActionResponse {
   harness: string
   botFolder?: string
   automationsCreated?: number
+  automationsUpdated?: number
   message: string
 }
 

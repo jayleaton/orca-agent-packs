@@ -1,11 +1,44 @@
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { execFile } from 'node:child_process'
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync
+} from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { promisify } from 'node:util'
 import type { BotAutomationSpec, InstalledOrcaBotSummary } from '../src/protocol'
-import { slugify, type PackBot } from './pack-parser'
+import { slugify, type PackAgent, type PackBot } from './pack-parser'
+
+const execFileAsync = promisify(execFile)
 
 export function orcaBotsRoot(home = homedir()): string {
   return join(home, '.orca', 'bots')
+}
+
+export interface ParsedSoulSyncTag {
+  botSlug?: string
+  packSlug?: string
+  project?: string
+}
+
+export function parseSoulSyncTag(soulText: string): ParsedSoulSyncTag {
+  const match = /<!--\s*orca-agent-packs:([^>]+?)-->/i.exec(soulText)
+  if (!match) return {}
+  const body = match[1].trim()
+  const botMatch = /\bbot=([^\s]+)/i.exec(body)
+  const packMatch = /\bpack=([^\s]+)/i.exec(body)
+  const projectMatch = /\bproject=(.+)$/i.exec(body)
+  return {
+    ...(botMatch?.[1] ? { botSlug: slugify(botMatch[1]) } : {}),
+    ...(packMatch?.[1] ? { packSlug: packMatch[1].trim() } : {}),
+    ...(projectMatch?.[1]?.trim() ? { project: projectMatch[1].trim() } : {})
+  }
 }
 
 export function listInstalledOrcaBots(home = homedir()): InstalledOrcaBotSummary[] {
@@ -26,6 +59,7 @@ export function listInstalledOrcaBots(home = homedir()): InstalledOrcaBotSummary
       if (!parsed.id || !parsed.name) continue
       const soulPath = join(folderPath, 'SOUL.md')
       const soulText = existsSync(soulPath) ? readFileSync(soulPath, 'utf8').trim() : ''
+      const tag = parseSoulSyncTag(soulText)
       const firstLine =
         soulText
           .split(/\r?\n/)
@@ -37,7 +71,10 @@ export function listInstalledOrcaBots(home = homedir()): InstalledOrcaBotSummary
         folder: entry.name,
         folderPath,
         agent: parsed.agent || 'claude',
-        soulPreview: firstLine.length > 140 ? `${firstLine.slice(0, 137)}...` : firstLine
+        soulPreview: firstLine.length > 140 ? `${firstLine.slice(0, 137)}...` : firstLine,
+        ...(tag.botSlug ? { syncedBotSlug: tag.botSlug } : {}),
+        ...(tag.packSlug ? { syncedPackSlug: tag.packSlug } : {}),
+        ...(tag.project ? { syncedProject: tag.project } : {})
       })
     } catch {
       // Skip malformed bot folder.
@@ -46,20 +83,61 @@ export function listInstalledOrcaBots(home = homedir()): InstalledOrcaBotSummary
   return bots.sort((a, b) => a.name.localeCompare(b.name))
 }
 
-export function renderBotSoulForProject(
-  bot: PackBot,
+export function formatAgentRosterMarkdown(agents: readonly PackAgent[]): string {
+  if (agents.length === 0) {
+    return '- _No pack agents currently loaded._'
+  }
+  const sorted = [...agents].sort((a, b) => a.slug.localeCompare(b.slug))
+  return sorted
+    .map((agent) => {
+      const specs = [`harness \`${agent.harness}\``]
+      if (agent.model) specs.push(`model \`${agent.model}\``)
+      if (agent.effort) specs.push(`effort \`${agent.effort}\``)
+      const desc = agent.description.trim() ? ` — ${agent.description.trim()}` : ''
+      return `- \`${agent.slug}\` (**${agent.name}**): ${specs.join(', ')} (worktree prefix \`${agent.slug}-*\`)${desc}`
+    })
+    .join('\n')
+}
+
+export function interpolateProjectTemplate(
+  text: string,
   project?: { name: string; path?: string }
 ): string {
-  let body = bot.soul.trim()
+  let out = text
   if (project) {
-    body = body.replace(/\{\{\s*project\s*\}\}/gi, project.name)
+    out = out.replace(/\{\{\s*project\s*\}\}/gi, project.name)
     if (project.path) {
-      body = body.replace(/\{\{\s*repoPath\s*\}\}/gi, project.path)
+      out = out.replace(/\{\{\s*repoPath\s*\}\}/gi, project.path)
     } else {
-      body = body.replace(/\s*\(`?\{\{\s*repoPath\s*\}\}`?\)/gi, '')
-      body = body.replace(/\{\{\s*repoPath\s*\}\}/gi, '')
+      out = out.replace(/\s*\(`?\{\{\s*repoPath\s*\}\}`?\)/gi, '')
+      out = out.replace(/\{\{\s*repoPath\s*\}\}/gi, '')
     }
+  } else {
+    out = out.replace(/\{\{\s*project\s*\}\}/gi, 'this project')
+    out = out.replace(/\s*\(`?\{\{\s*repoPath\s*\}\}`?\)/gi, '')
+    out = out.replace(/\{\{\s*repoPath\s*\}\}/gi, '')
   }
+  return out
+}
+
+export function renderBotSoulForProject(
+  bot: PackBot,
+  project?: { name: string; path?: string },
+  agents?: readonly PackAgent[]
+): string {
+  let body = interpolateProjectTemplate(bot.soul.trim(), project)
+  const hasRosterPlaceholder = /\{\{\s*agentRoster\s*\}\}/i.test(body)
+  if (agents) {
+    const rosterMd = formatAgentRosterMarkdown(agents)
+    if (hasRosterPlaceholder) {
+      body = body.replace(/\{\{\s*agentRoster\s*\}\}/gi, rosterMd)
+    } else if (agents.length > 0 && !/^##\s+Agent Roster\b/im.test(body)) {
+      body = `${body}\n\n## Agent Roster\n${rosterMd}`
+    }
+  } else if (hasRosterPlaceholder) {
+    body = body.replace(/\{\{\s*agentRoster\s*\}\}/gi, '- _No pack agents currently loaded._')
+  }
+
   const footer = project
     ? `\n\n<!-- orca-agent-packs:bot=${bot.slug} pack=${bot.packSlug} project=${project.name} -->`
     : `\n\n<!-- orca-agent-packs:bot=${bot.slug} pack=${bot.packSlug} -->`
@@ -82,7 +160,7 @@ export interface SyncBotResult {
 /**
  * Syncs a pack bot's SOUL.md, declared skills, and harness model/effort settings into an existing
  * Orca bot's home folder (`~/.orca/bots/<folder>`). Never overwrites `MEMORY.md` or Orca's
- * generated `bot.json` / `AGENTS.md` / `CLAUDE.md`.
+ * generated `bot.json` / `AGENTS.md` / `CLAUDE.md` (and never changes the bot's display name).
  */
 export function syncPackBotToHome(args: {
   bot: PackBot
@@ -90,8 +168,9 @@ export function syncPackBotToHome(args: {
   botName: string
   packDir: string
   project?: { name: string; path?: string }
+  agents?: readonly PackAgent[]
 }): SyncBotResult {
-  const { bot, botHomeDir, botName, packDir, project } = args
+  const { bot, botHomeDir, botName, packDir, project, agents } = args
   if (!existsSync(botHomeDir)) {
     throw new Error(`Orca bot folder does not exist: ${botHomeDir}`)
   }
@@ -99,11 +178,18 @@ export function syncPackBotToHome(args: {
   const writtenPaths: string[] = []
 
   // 1. Write SOUL.md (Orca reads SOUL.md live on every turn and roster check).
-  const soulContent = renderBotSoulForProject(bot, project)
+  const soulContent = renderBotSoulForProject(bot, project, agents)
   writeFileSync(join(botHomeDir, 'SOUL.md'), soulContent, 'utf8')
   writtenPaths.push('SOUL.md')
 
-  // 2. Provision only this bot's declared skills into the bot home folder.
+  // 2. Provision only this bot's declared skills into Orca's canonical `skills/` folder
+  //    and symlink them into harness skill directories so Orca's bot UI (`realpath` check)
+  //    and the live harness both see the exact same skill set without `agentOnly` drift.
+  const canonicalSkillsDir = join(botHomeDir, 'skills')
+  rmSync(canonicalSkillsDir, { recursive: true, force: true })
+  mkdirSync(canonicalSkillsDir, { recursive: true })
+  writtenPaths.push('skills')
+
   const skillTargets = ['.agents/skills']
   if (bot.harness === 'claude' || bot.harness === 'claude-agent-teams') {
     skillTargets.push('.claude/skills')
@@ -116,11 +202,19 @@ export function syncPackBotToHome(args: {
     mkdirSync(absTarget, { recursive: true })
     writtenPaths.push(relTarget)
   }
+  const symlinkType = process.platform === 'win32' ? 'junction' : 'dir'
   for (const skill of bot.skills) {
     const src = join(packDir, 'skills', skill)
     if (!existsSync(src)) continue
+    const canonicalDest = join(canonicalSkillsDir, skill)
+    cpSync(src, canonicalDest, { recursive: true })
     for (const relTarget of skillTargets) {
-      cpSync(src, join(botHomeDir, relTarget, skill), { recursive: true })
+      const linkDest = join(botHomeDir, relTarget, skill)
+      try {
+        symlinkSync(canonicalDest, linkDest, symlinkType)
+      } catch {
+        cpSync(canonicalDest, linkDest, { recursive: true })
+      }
     }
   }
 
@@ -179,6 +273,210 @@ export function syncPackBotToHome(args: {
   }
 }
 
+export type OrcaCliRunner = (args: string[]) => Promise<string>
+
+export async function runOrcaCli(args: string[]): Promise<string> {
+  const candidates =
+    process.platform === 'win32'
+      ? ['orca', 'orca.cmd', 'orca.exe']
+      : [
+          'orca',
+          '/Applications/Orca.app/Contents/Resources/bin/orca',
+          join(homedir(), '.local', 'bin', 'orca')
+        ]
+  let lastError: unknown = null
+  for (const bin of candidates) {
+    try {
+      const { stdout } = await execFileAsync(bin, args, {
+        timeout: 15_000,
+        maxBuffer: 4 * 1024 * 1024
+      })
+      return stdout
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code
+      lastError = error
+      if (code === 'ENOENT') continue
+      throw error
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error('Orca CLI not found.')
+}
+
+interface ExistingOrcaAutomation {
+  id?: string
+  name?: string
+  botId?: string
+  botName?: string
+  bot?: string | { botId?: string; botName?: string; name?: string }
+  enabled?: boolean
+  status?: string
+  schedule?: string
+  trigger?: string
+  rrule?: string
+  cron?: string
+  prompt?: string
+}
+
+function parseAutomationsListJson(raw: string): ExistingOrcaAutomation[] {
+  const parsed = JSON.parse(raw) as
+    | ExistingOrcaAutomation[]
+    | {
+        automations?: ExistingOrcaAutomation[]
+        result?: { automations?: ExistingOrcaAutomation[] }
+      }
+  if (Array.isArray(parsed)) return parsed
+  if (parsed && Array.isArray(parsed.result?.automations)) return parsed.result.automations
+  if (parsed && Array.isArray(parsed.automations)) return parsed.automations
+  return []
+}
+
+function automationBelongsToBot(
+  item: ExistingOrcaAutomation,
+  botName: string,
+  botId?: string
+): boolean {
+  const nestedBot = typeof item.bot === 'object' && item.bot !== null ? item.bot : null
+  const itemBotId = item.botId ?? nestedBot?.botId
+  if (botId && itemBotId && itemBotId === botId) return true
+  const targetLower = botName.trim().toLowerCase()
+  const itemBotName =
+    item.botName ??
+    nestedBot?.botName ??
+    nestedBot?.name ??
+    (typeof item.bot === 'string' ? item.bot : undefined)
+  if (itemBotName && itemBotName.trim().toLowerCase() === targetLower) return true
+  return false
+}
+
+export interface SyncBotAutomationsResult {
+  created: string[]
+  updated: string[]
+  existing: string[]
+  warnings: string[]
+}
+
+/**
+ * Registers or updates a pack bot's declared automations in Orca via `orca automations`.
+ * Idempotent by automation name + bot; never duplicates existing automations.
+ */
+export async function syncBotAutomations(args: {
+  bot: PackBot
+  botName: string
+  botId?: string
+  botAgent?: string
+  project?: { name: string; path?: string }
+  runOrca?: OrcaCliRunner
+}): Promise<SyncBotAutomationsResult> {
+  const { bot, botName, botId, botAgent, project, runOrca = runOrcaCli } = args
+  const result: SyncBotAutomationsResult = {
+    created: [],
+    updated: [],
+    existing: [],
+    warnings: []
+  }
+  if (bot.automations.length === 0) return result
+
+  let existingList: ExistingOrcaAutomation[] = []
+  try {
+    const raw = await runOrca(['automations', 'list', '--json'])
+    existingList = parseAutomationsListJson(raw)
+  } catch (error) {
+    result.warnings.push(
+      `Could not list Orca automations: ${error instanceof Error ? error.message : String(error)}`
+    )
+    return result
+  }
+
+  for (const auto of bot.automations) {
+    const name = auto.name.trim()
+    const schedule = auto.schedule.trim()
+    const prompt = interpolateProjectTemplate(auto.prompt.trim(), project)
+    if (!name || !schedule || !prompt) continue
+    const wantEnabled = auto.enabled !== false
+
+    const match = existingList.find(
+      (item) =>
+        item.name &&
+        item.name.trim().toLowerCase() === name.toLowerCase() &&
+        automationBelongsToBot(item, botName, botId)
+    )
+
+    if (!match) {
+      const cliArgs = [
+        'automations',
+        'create',
+        '--name',
+        name,
+        '--bot',
+        botName,
+        '--trigger',
+        schedule,
+        '--prompt',
+        prompt
+      ]
+      if (bot.harness && botAgent && bot.harness !== botAgent) {
+        cliArgs.push('--agent', bot.harness)
+      }
+      if (bot.model) {
+        cliArgs.push('--model', bot.model)
+      }
+      if (bot.effort) {
+        cliArgs.push('--effort', bot.effort)
+      }
+      cliArgs.push(wantEnabled ? '--enabled' : '--disabled', '--json')
+      try {
+        await runOrca(cliArgs)
+        result.created.push(name)
+      } catch (error) {
+        result.warnings.push(
+          `Failed to register automation "${name}": ${error instanceof Error ? error.message : String(error)}`
+        )
+      }
+      continue
+    }
+
+    const currentEnabled =
+      typeof match.enabled === 'boolean'
+        ? match.enabled
+        : match.status
+          ? match.status.toLowerCase() !== 'disabled' && match.status.toLowerCase() !== 'paused'
+          : undefined
+    const currentSchedule = (match.trigger ?? match.rrule ?? match.schedule ?? match.cron ?? '').trim()
+    const currentPrompt = (match.prompt ?? '').trim()
+    const needsUpdate =
+      Boolean(match.id) &&
+      ((currentEnabled !== undefined && currentEnabled !== wantEnabled) ||
+        (currentSchedule.length > 0 && currentSchedule !== schedule) ||
+        (currentPrompt.length > 0 && currentPrompt !== prompt))
+
+    if (needsUpdate && match.id) {
+      const editArgs = [
+        'automations',
+        'edit',
+        match.id,
+        '--trigger',
+        schedule,
+        '--prompt',
+        prompt,
+        wantEnabled ? '--enabled' : '--disabled',
+        '--json'
+      ]
+      try {
+        await runOrca(editArgs)
+        result.updated.push(name)
+      } catch (error) {
+        result.warnings.push(
+          `Failed to update automation "${name}": ${error instanceof Error ? error.message : String(error)}`
+        )
+      }
+    } else {
+      result.existing.push(name)
+    }
+  }
+
+  return result
+}
+
 export function suggestedProjectBotName(bot: PackBot, projectName?: string): string {
   const cleanProject = projectName?.trim()
   if (!cleanProject || cleanProject === '~') return bot.name
@@ -192,6 +490,7 @@ export function findMatchingInstalledBot(
 ): InstalledOrcaBotSummary | null {
   const wantedName = suggestedProjectBotName(bot, projectName).toLowerCase()
   const wantedSlug = slugify(wantedName)
+  const cleanProjectLower = projectName?.trim().toLowerCase()
   return (
     installed.find(
       (b) =>
@@ -199,10 +498,20 @@ export function findMatchingInstalledBot(
         slugify(b.name) === wantedSlug ||
         slugify(b.folder) === wantedSlug
     ) ??
+    (cleanProjectLower
+      ? installed.find(
+          (b) =>
+            b.syncedBotSlug === bot.slug &&
+            b.syncedProject?.trim().toLowerCase() === cleanProjectLower
+        )
+      : undefined) ??
     installed.find(
       (b) =>
-        b.name.toLowerCase() === bot.name.toLowerCase() || slugify(b.folder) === bot.slug
+        b.syncedBotSlug === bot.slug ||
+        slugify(b.folder) === bot.slug ||
+        slugify(b.folder).startsWith(`${bot.slug}-`)
     ) ??
+    installed.find((b) => b.name.toLowerCase() === bot.name.toLowerCase()) ??
     null
   )
 }
