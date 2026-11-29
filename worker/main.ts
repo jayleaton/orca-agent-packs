@@ -15,6 +15,7 @@ import {
   syncPackGitRepo
 } from './pack-sync'
 import { buildPackLaunchCommand } from './shell-builder'
+import { provisionWorkspaceForAgent, type ProvisionResult } from './workspace-provisioner'
 
 interface WorkspaceRecord {
   id: string
@@ -389,6 +390,80 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return matched.agent
   }
 
+  function provisionIfMatched(ws: {
+    id: string
+    name: string
+    branch: string
+    path: string
+    hostId: string | null
+  }): ProvisionResult | null {
+    if (!ws.path || (ws.hostId && ws.hostId !== 'local')) return null
+    const agents = listAgents()
+    if (agents.length === 0) return null
+    const matched = matchAgentForWorkspace(ws, agents)
+    if (!matched) return null
+    const packDir = localPackDir(matched.packSlug)
+    if (!existsSync(packDir)) return null
+    try {
+      const res = provisionWorkspaceForAgent({
+        workspacePath: ws.path,
+        packDir,
+        agent: matched
+      })
+      if (res.applied) {
+        orca.log(
+          `Provisioned workspace "${ws.name}" (${ws.path}) for "${matched.slug}" (${matched.harness}): ${res.writtenPaths.join(', ')}`
+        )
+      }
+      return res
+    } catch (error) {
+      orca.log(
+        `Failed to provision workspace "${ws.path}" for "${matched.slug}": ${error instanceof Error ? error.message : String(error)}`
+      )
+      return null
+    }
+  }
+
+  async function applyPackAgentToWorkspace(
+    slug: string,
+    explicitPath?: string
+  ): Promise<ProvisionResult> {
+    const agent = agentsBySlug.get(slugify(slug))
+    if (!agent) {
+      throw new Error(`Unknown pack agent: ${slug}`)
+    }
+    let workspacePath = explicitPath?.trim() || ''
+    if (!workspacePath) {
+      const ctx = await orca.host.call('workspace.readContext')
+      if (!ctx?.workspaceId) {
+        throw new Error('No active workspace. Open or focus a workspace first.')
+      }
+      workspacePath =
+        workspacesById.get(ctx.workspaceId)?.path ||
+        extractWorkspacePathFromId(ctx.workspaceId) ||
+        ''
+      if (!workspacePath) {
+        await refreshWorkspaces(1000)
+        workspacePath =
+          workspacesById.get(ctx.workspaceId)?.path ||
+          extractWorkspacePathFromId(ctx.workspaceId) ||
+          ''
+      }
+    }
+    if (!workspacePath) {
+      throw new Error('Could not resolve local filesystem path for the active workspace.')
+    }
+    const packDir = localPackDir(agent.packSlug)
+    if (!existsSync(packDir)) {
+      throw new Error(`Pack "${agent.packSlug}" is not cloned locally yet. Sync packs first.`)
+    }
+    const result = provisionWorkspaceForAgent({ workspacePath, packDir, agent })
+    orca.log(
+      `Applied pack agent "${agent.slug}" files to ${workspacePath}: ${result.writtenPaths.join(', ')}`
+    )
+    return result
+  }
+
   async function launchPackAgentInWorkspace(
     slug: string,
     prompt?: string
@@ -400,6 +475,18 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const ctx = await orca.host.call('workspace.readContext')
     if (!ctx?.workspaceId) {
       throw new Error('No active workspace. Open or focus a workspace first.')
+    }
+    const wsPath =
+      workspacesById.get(ctx.workspaceId)?.path || extractWorkspacePathFromId(ctx.workspaceId)
+    if (wsPath && existsSync(wsPath)) {
+      const packDir = localPackDir(agent.packSlug)
+      if (existsSync(packDir)) {
+        try {
+          provisionWorkspaceForAgent({ workspacePath: wsPath, packDir, agent })
+        } catch {
+          // Non-fatal; Terminal launch hook also provisions on the execution host.
+        }
+      }
     }
     pendingLaunches.push({
       workspaceId: ctx.workspaceId,
@@ -458,13 +545,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const latest = pendingCreates.pop()!
       matchedName = latest.name
     }
-    workspacesById.set(event.workspaceId, {
+    const record: WorkspaceRecord = {
       id: event.workspaceId,
       name: matchedName,
       branch: event.branch,
       path: event.path,
       hostId: null
-    })
+    }
+    workspacesById.set(event.workspaceId, record)
+    provisionIfMatched(record)
   })
 
   orca.hooks.on('agent.launch.before', async (event, next) => {
@@ -595,6 +684,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
     workspacesById.set(event.workspaceId, record)
     workspacesById.set(id, record)
+    provisionIfMatched(record)
   })
 
   orca.events.on('workspace.removed', (event) => {
@@ -648,6 +738,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   orca.panels.handle('packs.launch', async ({ slug, prompt }) => {
     return launchPackAgentInWorkspace(slug, prompt)
   })
+  orca.panels.handle('packs.apply', async ({ slug, workspacePath }) => {
+    return applyPackAgentToWorkspace(slug, workspacePath)
+  })
 
   // Command palette entries.
   orca.commands.register('sync-packs', async () => {
@@ -657,6 +750,42 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       body: `${snap.packs.length} pack(s), ${snap.agents.length} agent(s) ready.`
     })
     return { packs: snap.packs.length, agents: snap.agents.length }
+  })
+
+  orca.commands.register('apply-to-workspace', async () => {
+    const agents = listAgents()
+    if (agents.length === 0) {
+      await orca.host.call('notifications.show', {
+        title: 'Agent Packs',
+        body: 'No agents loaded yet. Add a pack Git URL in the Agent Packs panel.'
+      })
+      return { applied: false, reason: 'no_agents' }
+    }
+    const defaultSetting = await orca.settings.get('defaultAgent').catch(() => '')
+    const defaultSlug =
+      typeof defaultSetting === 'string' && defaultSetting.trim() ? slugify(defaultSetting) : null
+    const ctx = await orca.host.call('workspace.readContext').catch(() => null)
+    const wsMatch = ctx
+      ? matchAgentForWorkspace(
+          {
+            name: ctx.displayName,
+            branch: ctx.branch,
+            path: extractWorkspacePathFromId(ctx.workspaceId)
+          },
+          agents
+        )
+      : null
+    const chosenSlug =
+      (selectedAgentSlug && agentsBySlug.has(selectedAgentSlug) ? selectedAgentSlug : null) ??
+      wsMatch?.slug ??
+      (defaultSlug && agentsBySlug.has(defaultSlug) ? defaultSlug : null) ??
+      agents[0].slug
+    const result = await applyPackAgentToWorkspace(chosenSlug)
+    await orca.host.call('notifications.show', {
+      title: `Applied ${agentsBySlug.get(chosenSlug)?.name ?? chosenSlug} to workspace`,
+      body: `Provisioned ${result.writtenPaths.join(', ')}`
+    })
+    return result
   })
 
   orca.commands.register('launch-from-pack', async () => {

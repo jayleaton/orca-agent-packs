@@ -357,6 +357,13 @@ export function buildPackLaunchCommand(args: {
     lines.push('rm -f .orca-pack-mcp.json .orca-pack-agy-settings.json .orca-pack-opencode.json')
   }
 
+  // Remove pack-managed workspace instruction files in Terminal mode to avoid duplicating
+  // instructions that agent.prompt.before already prepends to the first prompt.
+  lines.push(
+    `for _op_f in '.agents/rules/agent-pack.md' 'CLAUDE.local.md' 'AGENTS.override.md' '.opencode/agent-pack-instructions.md'; do ` +
+      `if [ -f "$_op_f" ] && grep -q 'orca-agent-packs:managed' "$_op_f" 2>/dev/null; then rm -f "$_op_f"; fi; done`
+  )
+
   // Keep git status clean inside worktrees by adding pack-managed paths to git info/exclude.
   const excludeChecks = excludeEntries
     .map(

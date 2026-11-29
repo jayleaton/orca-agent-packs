@@ -73,6 +73,10 @@ declare module 'orca' {
       input: { slug: string; prompt?: string }
       output: { terminalId: string; workspaceId: string; agent: string }
     }
+    'packs.apply': {
+      input: { slug: string; workspacePath?: string }
+      output: { applied: boolean; agentSlug: string; workspacePath: string; writtenPaths: string[]; notes: string[] }
+    }
   }
   interface PluginPanelEvents {
     'packs.updated': PacksSnapshot
