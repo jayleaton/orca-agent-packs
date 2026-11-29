@@ -13,6 +13,8 @@ import {
   IconButton,
   Input,
   KeyValue,
+  List,
+  ListItem,
   plugin,
   read,
   Row,
@@ -29,7 +31,12 @@ import {
 } from 'orca'
 import type {
   BotAutomationSpec,
+  FleetBotGroup,
+  FleetGateQuestion,
+  FleetSnapshot,
+  FleetWorkerRow,
   McpServerSpec,
+  OrcaProjectSummary,
   PackAgentSummary,
   PackBotSummary,
   PacksSnapshot,
@@ -43,10 +50,22 @@ const EMPTY_SNAPSHOT: PacksSnapshot = {
   agents: [],
   bots: [],
   installedBots: [],
+  projects: [],
+  pendingCaptain: null,
   workspaceRecords: [],
   syncing: false,
   selectedAgentSlug: null,
   activeWorkspace: null
+}
+
+const EMPTY_FLEET: FleetSnapshot = {
+  updatedAt: 0,
+  counts: { running: 0, needsYou: 0, waiting: 0, doneToday: 0 },
+  bots: [],
+  hosts: [],
+  quotaWarnings: [],
+  packDrifts: [],
+  summaryPopoverOpen: false
 }
 
 const UPDATE_POLICY_OPTIONS: { value: UpstreamUpdatePolicy; label: string }[] = [
@@ -115,9 +134,26 @@ interface SkillEditorDraft {
   content: string
 }
 
+interface ProjectCaptainDraft {
+  projectKey: string
+  projectName: string
+  repoPath: string
+  host: string
+  templateSlug: string
+  botName: string
+  harness: string
+  model: string
+  effort: string
+  maxParallelWorkers: number
+  skills: string[]
+  automations: BotAutomationSpec[]
+  soul: string
+}
+
 const snapshot = atom<PacksSnapshot>('packs-snapshot', EMPTY_SNAPSHOT)
+const fleetState = atom<FleetSnapshot>('fleet-snapshot', EMPTY_FLEET)
 const loading = atom(true)
-const activeTab = atom<'agents' | 'bots' | 'packs'>('active-tab', 'agents')
+const activeTab = atom<'fleet' | 'agents' | 'bots' | 'packs'>('active-tab', 'fleet')
 const filterText = atom('filter', '')
 const launchPrompt = atom('launch-prompt', '')
 const newPackUrl = atom('new-pack-url', '')
@@ -125,12 +161,52 @@ const busyAction = atom<string | null>(null)
 const editorDraft = atom<AgentEditorDraft | null>(null)
 const botEditorDraft = atom<BotEditorDraft | null>(null)
 const skillEditorDraft = atom<SkillEditorDraft | null>(null)
+const captainDraft = atom<ProjectCaptainDraft | null>(null)
 const savingEditor = atom(false)
 const notice = atom<{
   tone: 'success' | 'warning' | 'danger' | 'neutral'
   title?: string
   text: string
 } | null>(null)
+
+function formatElapsed(startedAt?: number, settledAt?: number): string {
+  if (!startedAt) return '—'
+  const end = settledAt ?? Date.now()
+  const sec = Math.max(0, Math.floor((end - startedAt) / 1000))
+  if (sec < 60) return `${sec}s`
+  const min = Math.floor(sec / 60)
+  const rem = sec % 60
+  if (min < 60) return rem > 0 ? `${min}m ${rem}s` : `${min}m`
+  const hr = Math.floor(min / 60)
+  return `${hr}h ${min % 60}m`
+}
+
+function buildClientAgentRoster(agents: readonly PackAgentSummary[]): string {
+  if (agents.length === 0) return '- (No agents loaded in pack)'
+  return agents
+    .map((a) => {
+      const parts = [`harness \`${a.harness}\``]
+      if (a.model) parts.push(`model \`${a.model}\``)
+      if (a.effort) parts.push(`effort \`${a.effort}\``)
+      const desc = a.description ? ` — ${a.description}` : ''
+      return `- \`${a.slug}\` (**${a.name}**): ${parts.join(', ')}${desc}`
+    })
+    .join('\n')
+}
+
+function interpolateCaptainSoul(
+  template: PackBotSummary,
+  projectName: string,
+  repoPath: string,
+  agents: readonly PackAgentSummary[]
+): string {
+  const maxWorkers = template.maxParallelWorkers ?? 15
+  return template.soul
+    .replace(/\{\{project\}\}/g, projectName || 'this project')
+    .replace(/\{\{repoPath\}\}/g, repoPath || '')
+    .replace(/\{\{maxParallelWorkers\}\}/g, String(maxWorkers))
+    .replace(/\{\{agentRoster\}\}/g, buildClientAgentRoster(agents))
+}
 
 function formatSyncTime(ts?: number): string {
   if (!ts) return 'never'
@@ -155,8 +231,12 @@ function slugifyClient(value: string): string {
 
 async function loadState(): Promise<void> {
   try {
-    const next = await plugin.request('packs.panelOpened').catch(() => plugin.request('packs.state'))
+    const [next, fleet] = await Promise.all([
+      plugin.request('packs.panelOpened').catch(() => plugin.request('packs.state')),
+      plugin.request('fleet.state').catch(() => EMPTY_FLEET)
+    ])
     set(snapshot, next)
+    set(fleetState, fleet)
   } catch (error) {
     set(notice, {
       tone: 'danger',
@@ -165,6 +245,198 @@ async function loadState(): Promise<void> {
     })
   } finally {
     set(loading, false)
+  }
+}
+
+async function refreshFleet(): Promise<void> {
+  set(busyAction, 'fleet-refresh')
+  try {
+    const next = await plugin.request('fleet.refresh')
+    set(fleetState, next)
+  } catch (error) {
+    set(notice, {
+      tone: 'danger',
+      title: 'Fleet refresh failed',
+      text: error instanceof Error ? error.message : String(error)
+    })
+  } finally {
+    set(busyAction, null)
+  }
+}
+
+async function setFleetSummaryOpen(open: boolean): Promise<void> {
+  try {
+    const next = await plugin.request('fleet.setSummaryOpen', { open })
+    set(fleetState, next)
+  } catch {
+    set(fleetState, { ...read(fleetState), summaryPopoverOpen: open })
+  }
+}
+
+async function openWorkerThreadAction(req: {
+  workspaceId?: string
+  terminalId?: string
+  worktreeName?: string
+  environment?: string
+  botName?: string
+}): Promise<void> {
+  set(busyAction, `open:${req.worktreeName ?? req.workspaceId ?? 'thread'}`)
+  set(notice, null)
+  try {
+    const res = await plugin.request('fleet.openThread', req)
+    if (!res.opened) {
+      set(notice, {
+        tone: 'warning',
+        title: 'Thread not open',
+        text: res.message
+      })
+    }
+  } catch (error) {
+    set(notice, {
+      tone: 'danger',
+      title: 'Could not open thread',
+      text: error instanceof Error ? error.message : String(error)
+    })
+  } finally {
+    set(busyAction, null)
+  }
+}
+
+async function answerGateAction(gate: FleetGateQuestion, answer: string): Promise<void> {
+  set(busyAction, `gate:${gate.itemNumber ?? gate.gateId ?? 'ask'}`)
+  set(notice, null)
+  try {
+    const res = await plugin.request('fleet.answerGate', {
+      source: gate.source,
+      ...(gate.gateId ? { gateId: gate.gateId } : {}),
+      ...(typeof gate.itemNumber === 'number' ? { itemNumber: gate.itemNumber } : {}),
+      ...(gate.botName ? { botName: gate.botName } : {}),
+      ...(gate.environment ? { environment: gate.environment } : {}),
+      answer
+    })
+    set(fleetState, res.snapshot)
+    set(notice, {
+      tone: 'success',
+      title: 'Answer sent',
+      text: res.message
+    })
+  } catch (error) {
+    set(notice, {
+      tone: 'danger',
+      title: 'Gate answer failed',
+      text: error instanceof Error ? error.message : String(error)
+    })
+  } finally {
+    set(busyAction, null)
+  }
+}
+
+function buildCaptainDraftForProject(
+  data: PacksSnapshot,
+  project?: OrcaProjectSummary
+): ProjectCaptainDraft | null {
+  const template = data.bots.find((b) => b.slug === 'captain') ?? data.bots[0]
+  if (!template) return null
+  const projectName = project?.name ?? data.activeWorkspace?.projectName ?? ''
+  const repoPath = project?.path ?? ''
+  const host = project?.host ?? 'local'
+  const key = project ? `${project.hostId}:${project.id}` : '__custom__'
+  return {
+    projectKey: key,
+    projectName,
+    repoPath,
+    host,
+    templateSlug: template.slug,
+    botName: projectName ? `${template.name} (${projectName})` : template.name,
+    harness: template.harness,
+    model: template.model ?? '',
+    effort: template.effort ?? '__default__',
+    maxParallelWorkers: template.maxParallelWorkers ?? 15,
+    skills: [...template.skills],
+    automations: template.automations.map((a) => ({
+      ...a,
+      prompt: a.prompt.replace(/\{\{project\}\}/g, projectName || 'this project')
+    })),
+    soul: interpolateCaptainSoul(template, projectName, repoPath, data.agents)
+  }
+}
+
+function openNewProjectCaptain(): void {
+  const data = read(snapshot)
+  if (data.bots.length === 0) {
+    openCreateBot()
+    return
+  }
+  const gitProjects = (data.projects ?? []).filter((p) => p.kind === 'git')
+  const defaultProj =
+    gitProjects.find((p) => p.name === data.activeWorkspace?.projectName) ??
+    gitProjects[0] ??
+    (data.projects ?? [])[0]
+  const draft = buildCaptainDraftForProject(data, defaultProj)
+  if (!draft) {
+    openCreateBot()
+    return
+  }
+  set(activeTab, 'bots')
+  set(botEditorDraft, null)
+  set(captainDraft, draft)
+}
+
+function selectCaptainProject(projectKey: string): void {
+  const data = read(snapshot)
+  const proj = (data.projects ?? []).find((p) => `${p.hostId}:${p.id}` === projectKey)
+  const next = buildCaptainDraftForProject(data, proj)
+  if (next) set(captainDraft, next)
+}
+
+async function prepareProjectCaptainAction(): Promise<void> {
+  const draft = read(captainDraft)
+  if (!draft) return
+  if (!draft.projectName.trim()) {
+    set(notice, { tone: 'danger', title: 'Select a project', text: 'Choose a project for this Captain.' })
+    return
+  }
+  set(savingEditor, true)
+  set(notice, null)
+  try {
+    const res = await plugin.request('packs.prepareProjectCaptain', {
+      templateSlug: draft.templateSlug,
+      botName: draft.botName.trim() || `Captain (${draft.projectName.trim()})`,
+      projectName: draft.projectName.trim(),
+      ...(draft.repoPath.trim() ? { repoPath: draft.repoPath.trim() } : {}),
+      host: draft.host,
+      harness: draft.harness,
+      ...(draft.model.trim() ? { model: draft.model.trim() } : {}),
+      ...(draft.effort && draft.effort !== '__default__' ? { effort: draft.effort } : {}),
+      maxParallelWorkers: draft.maxParallelWorkers,
+      skills: draft.skills,
+      automations: draft.automations,
+      soul: draft.soul
+    })
+    set(snapshot, res.snapshot)
+    set(captainDraft, null)
+    set(notice, {
+      tone: res.syncedImmediately ? 'success' : 'accent' as 'neutral',
+      title: res.syncedImmediately ? 'Captain synced' : 'Watching for new bot',
+      text: res.message
+    })
+  } catch (error) {
+    set(notice, {
+      tone: 'danger',
+      title: 'Captain setup failed',
+      text: error instanceof Error ? error.message : String(error)
+    })
+  } finally {
+    set(savingEditor, false)
+  }
+}
+
+async function cancelPendingCaptainAction(): Promise<void> {
+  try {
+    const next = await plugin.request('packs.cancelPendingCaptain')
+    set(snapshot, next)
+  } catch {
+    // Ignore.
   }
 }
 
@@ -877,6 +1149,9 @@ export function setup(ctx: PanelContext): void {
     plugin.on('packs.updated', (next) => {
       set(snapshot, next)
       set(loading, false)
+    }),
+    plugin.on('fleet.updated', (next) => {
+      set(fleetState, next)
     })
   )
   void loadState()
@@ -1436,6 +1711,459 @@ function BotCard({
   )
 }
 
+function FleetSummaryPopover({ fleet }: { fleet: FleetSnapshot }) {
+  const { counts, hosts, quotaWarnings, packDrifts } = fleet
+  return (
+    <Card title="Fleet · all bots" description="Status bar summary">
+      <Stack gap="sm">
+        <Row gap="xs" wrap>
+          <Badge tone="accent">{counts.running} running</Badge>
+          <Badge tone={counts.needsYou > 0 ? 'danger' : 'neutral'}>{counts.needsYou} need you</Badge>
+          <Badge tone={counts.waiting > 0 ? 'warning' : 'neutral'}>{counts.waiting} waiting</Badge>
+          <Badge tone="success">{counts.doneToday} done today</Badge>
+        </Row>
+
+        <KeyValue
+          label="Hosts & pack health"
+          items={[
+            ...hosts.map((h) => ({
+              label: h.name,
+              value: !h.reachable
+                ? `unreachable${h.error ? ` (${h.error})` : ''}`
+                : h.localhostOnlyWarning
+                  ? `${h.runningWorkers} running · ${h.runningWorkers}/${h.maxSlots} · ⚠ ${h.listenSummary ?? 'localhost only'}`
+                  : `${h.runningWorkers} running · ${h.runningWorkers}/${h.maxSlots} slots · ${h.orcaWindowOpen ? 'Orca open ✓' : 'Orca window closed'}${h.listenSummary ? ` · ${h.listenSummary}` : ''}`
+            })),
+            ...(quotaWarnings.length > 0
+              ? quotaWarnings.map((q) => ({
+                  label: `Quota (${q.source})`,
+                  value: q.message
+                }))
+              : []),
+            ...(packDrifts.length > 0
+              ? packDrifts.map((d) => ({
+                  label: `Pack (${d.packSlug})`,
+                  value: d.drifted
+                    ? `⚠ drift: local @${d.localSha ?? '?'} vs ${d.remoteHost} @${d.remoteSha ?? '?'}`
+                    : `@${d.localSha ?? d.remoteSha ?? '?'} · both hosts ✓`,
+                  code: true
+                }))
+              : [])
+          ]}
+        />
+
+        <Row gap="xs" wrap>
+          <Button
+            variant="solid"
+            size="sm"
+            icon="activity"
+            onPress={() => {
+              set(activeTab, 'fleet')
+              void setFleetSummaryOpen(false)
+            }}
+          >
+            Open Fleet
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            icon="close"
+            onPress={() => void setFleetSummaryOpen(false)}
+          >
+            Close
+          </Button>
+        </Row>
+      </Stack>
+    </Card>
+  )
+}
+
+function workerStateTone(state: FleetWorkerRow['state']): 'accent' | 'danger' | 'warning' | 'success' | 'neutral' {
+  if (state === 'running') return 'accent'
+  if (state === 'needs-you' || state === 'failed') return 'danger'
+  if (state === 'waiting') return 'warning'
+  if (state === 'done') return 'success'
+  return 'neutral'
+}
+
+function itemStatusLabel(status: string): string {
+  if (status === 'in_progress') return 'running'
+  if (status === 'needs_you') return 'needs you'
+  return status
+}
+
+function FleetTab({
+  fleet,
+  busy
+}: {
+  fleet: FleetSnapshot
+  busy: string | null
+}) {
+  const { counts, bots } = fleet
+  return (
+    <Stack gap="md">
+      <Row gap="xs" wrap>
+        <Badge tone={counts.running > 0 ? 'accent' : 'neutral'}>Running: {counts.running}</Badge>
+        <Badge tone={counts.needsYou > 0 ? 'danger' : 'neutral'}>Needs you: {counts.needsYou}</Badge>
+        <Badge tone={counts.waiting > 0 ? 'warning' : 'neutral'}>Waiting: {counts.waiting}</Badge>
+        <Badge tone={counts.doneToday > 0 ? 'success' : 'neutral'}>Done today: {counts.doneToday}</Badge>
+      </Row>
+
+      {bots.length === 0 ? (
+        <EmptyState
+          title="No bots active"
+          description="Set up a Captain bot in the Bots tab or start pack workers to see live fleet activity across hosts."
+          icon="activity"
+        />
+      ) : (
+        <Stack gap="md">
+          {bots.map((bot: FleetBotGroup) => (
+            <Card
+              key={bot.botId}
+              title={bot.projectName ? `${bot.botName} · ${bot.projectName}` : bot.botName}
+              description={`${bot.activeWorkers} / ${bot.maxParallelWorkers} active workers · ${bot.host}`}
+            >
+              <Stack gap="sm">
+                <Row gap="xs" wrap>
+                  <Badge tone={bot.activeWorkers > 0 ? 'accent' : 'neutral'}>
+                    {bot.activeWorkers} / {bot.maxParallelWorkers}
+                  </Badge>
+                  <Badge tone="neutral">{bot.host}</Badge>
+                </Row>
+
+                {bot.items.length === 0 ? (
+                  <Text muted size="xs">
+                    No active or today&apos;s jobs for {bot.botName}.
+                  </Text>
+                ) : (
+                  <Stack gap="sm">
+                    {bot.items.map((item) => (
+                      <Stack key={item.uid} gap="xs">
+                        {item.status === 'needs_you' && item.gate ? (
+                          <Callout
+                            tone="danger"
+                            title={`Needs you${item.number ? ` · #${item.number}` : ''}: ${item.title}`}
+                            icon="warning"
+                          >
+                            <Stack gap="xs">
+                              {item.gate.context ? (
+                                <Text muted size="xs">
+                                  {item.gate.context}
+                                </Text>
+                              ) : null}
+                              <Text size="xs" weight="semibold">
+                                {item.gate.prompt}
+                              </Text>
+                              <Row gap="xs" wrap>
+                                {item.gate.options.map((opt) => (
+                                  <Button
+                                    key={opt.label}
+                                    variant={opt.recommended ? 'solid' : 'outline'}
+                                    size="sm"
+                                    disabled={Boolean(busy)}
+                                    onPress={() => void answerGateAction(item.gate!, opt.label)}
+                                  >
+                                    {opt.label}
+                                  </Button>
+                                ))}
+                                {item.gate.options.length === 0 ? (
+                                  <Button
+                                    variant="solid"
+                                    size="sm"
+                                    disabled={Boolean(busy)}
+                                    onPress={() => void answerGateAction(item.gate!, 'Approved')}
+                                  >
+                                    Approve
+                                  </Button>
+                                ) : null}
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  icon="open-external"
+                                  disabled={Boolean(busy)}
+                                  onPress={() =>
+                                    void openWorkerThreadAction({
+                                      workspaceId: item.gate?.threadWorkspaceId,
+                                      terminalId: item.gate?.threadTerminalId,
+                                      botName: bot.botName,
+                                      environment: item.environment
+                                    })
+                                  }
+                                >
+                                  Open thread
+                                </Button>
+                              </Row>
+                            </Stack>
+                          </Callout>
+                        ) : (
+                          <Row gap="xs" align="center" wrap>
+                            <Badge
+                              tone={
+                                item.status === 'in_progress'
+                                  ? 'accent'
+                                  : item.status === 'waiting'
+                                    ? 'warning'
+                                    : item.status === 'done'
+                                      ? 'success'
+                                      : 'neutral'
+                              }
+                            >
+                              {itemStatusLabel(item.status)}
+                            </Badge>
+                            <Text size="sm" weight="medium">
+                              {item.number ? `#${item.number} ` : ''}
+                              {item.title}
+                            </Text>
+                          </Row>
+                        )}
+
+                        {item.waitNote ? (
+                          <Text muted size="xs">
+                            Waiting: {item.waitNote}
+                          </Text>
+                        ) : null}
+
+                        {item.workers.length > 0 ? (
+                          <List label={`Workers for ${item.title}`}>
+                            {item.workers.map((w) => {
+                              const modelPart = w.model
+                                ? `${w.model}${w.effort ? ` · ${w.effort}` : ''}`
+                                : w.harness || 'pack'
+                              const elapsed = formatElapsed(w.startedAt, w.settledAt)
+                              const desc = `${w.worktreeName} · ${w.host} · ${elapsed} · ${modelPart}${w.note ? ` · ${w.note}` : ''}`
+                              return (
+                                <ListItem
+                                  key={w.id}
+                                  title={`${w.agentName} (${w.state})`}
+                                  description={desc}
+                                  icon={
+                                    w.state === 'running'
+                                      ? 'play'
+                                      : w.state === 'done'
+                                        ? 'check'
+                                        : w.state === 'failed' || w.state === 'needs-you'
+                                          ? 'warning'
+                                          : 'pause'
+                                  }
+                                  disabled={Boolean(busy)}
+                                  onPress={() =>
+                                    void openWorkerThreadAction({
+                                      workspaceId: w.workspaceId,
+                                      terminalId: w.terminalId,
+                                      worktreeName: w.worktreeName,
+                                      environment: w.environment
+                                    })
+                                  }
+                                />
+                              )
+                            })}
+                          </List>
+                        ) : null}
+                      </Stack>
+                    ))}
+                  </Stack>
+                )}
+              </Stack>
+            </Card>
+          ))}
+        </Stack>
+      )}
+    </Stack>
+  )
+}
+
+function ProjectCaptainWizard({
+  draft,
+  data,
+  saving
+}: {
+  draft: ProjectCaptainDraft
+  data: PacksSnapshot
+  saving: boolean
+}) {
+  const projectOptions = [
+    ...(data.projects ?? []).map((p) => ({
+      value: `${p.hostId}:${p.id}`,
+      label: `${p.name} (${p.host}${p.kind === 'folder' ? ' · folder' : ''})`
+    })),
+    { value: '__custom__', label: 'Custom project name…' }
+  ]
+  const existingForProject = data.installedBots.find(
+    (ib) =>
+      draft.projectName &&
+      ((ib.linkedProject ?? ib.syncedProject)?.toLowerCase() === draft.projectName.toLowerCase() ||
+        ib.folder.toLowerCase().includes(slugifyClient(draft.projectName)))
+  )
+  const templateBot = data.bots.find((b) => b.slug === draft.templateSlug) ?? data.bots[0]
+  const pack = data.packs.find((p) => p.slug === templateBot?.packSlug) ?? data.packs[0]
+  const availableSkills = Array.from(new Set([...(pack?.skills ?? []), ...draft.skills])).sort()
+
+  return (
+    <Card
+      title="New Captain for a project"
+      description="Prefilled from your pack's Captain template. One Captain per project."
+    >
+      <Stack gap="sm">
+        <Select
+          label="Project"
+          value={draft.projectKey}
+          disabled={saving}
+          options={projectOptions}
+          onChange={(val) => selectCaptainProject(val)}
+        />
+
+        {draft.projectKey === '__custom__' ? (
+          <Input
+            label="Project name"
+            placeholder="my-project"
+            value={draft.projectName}
+            disabled={saving}
+            onChange={(val) =>
+              set(captainDraft, {
+                ...draft,
+                projectName: val,
+                botName: val.trim() ? `Captain (${val.trim()})` : 'Captain',
+                soul: templateBot
+                  ? interpolateCaptainSoul(templateBot, val, draft.repoPath, data.agents)
+                  : draft.soul
+              })
+            }
+          />
+        ) : null}
+
+        {existingForProject ? (
+          <Callout
+            tone="warning"
+            title={`This project already has a Captain: ${existingForProject.name}`}
+            icon="bot"
+          >
+            <Stack gap="xs">
+              <Text size="xs">
+                One Captain per project. Open or re-sync {existingForProject.name} instead of
+                creating a second bot.
+              </Text>
+              <Row gap="xs" wrap>
+                {templateBot ? (
+                  <Button
+                    variant="solid"
+                    size="sm"
+                    icon="refresh"
+                    disabled={saving}
+                    onPress={() => {
+                      set(captainDraft, null)
+                      void syncBotFromPack(templateBot, existingForProject.folder)
+                    }}
+                  >
+                    Sync existing Captain ({existingForProject.name})
+                  </Button>
+                ) : null}
+                <Button
+                  variant="outline"
+                  size="sm"
+                  icon="open-external"
+                  onPress={() =>
+                    void openWorkerThreadAction({
+                      workspaceId: `folder:${existingForProject.folderPath}`,
+                      botName: existingForProject.name
+                    })
+                  }
+                >
+                  Open existing Captain
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  icon="close"
+                  onPress={() => set(captainDraft, null)}
+                >
+                  Cancel
+                </Button>
+              </Row>
+            </Stack>
+          </Callout>
+        ) : (
+          <Stack gap="sm">
+            <Input
+              label="Bot name"
+              value={draft.botName}
+              disabled={saving}
+              onChange={(val) => set(captainDraft, { ...draft, botName: val })}
+            />
+            <KeyValue
+              label="Prefilled from Captain template"
+              items={[
+                { label: 'Project / Host', value: `${draft.projectName || '—'} (${draft.host})`, code: true },
+                ...(draft.repoPath ? [{ label: 'Repo path', value: draft.repoPath, code: true }] : []),
+                {
+                  label: 'Harness / Model / Effort',
+                  value: `${draft.harness} · ${draft.model || 'default'} · ${draft.effort}`,
+                  code: true
+                },
+                { label: 'Max parallel workers', value: String(draft.maxParallelWorkers), code: true },
+                { label: 'Skills', value: `${draft.skills.length}: ${draft.skills.join(', ')}` },
+                {
+                  label: 'Automations',
+                  value:
+                    draft.automations.length > 0
+                      ? draft.automations.map((a) => `${a.name} (${a.schedule})`).join(', ')
+                      : 'None'
+                }
+              ]}
+            />
+            <Collapsible title="Review prefilled SOUL.md & skills">
+              <Stack gap="xs">
+                <Textarea
+                  label="SOUL.md (project & roster filled in)"
+                  rows={8}
+                  value={draft.soul}
+                  disabled={saving}
+                  onChange={(val) => set(captainDraft, { ...draft, soul: val })}
+                />
+                <Field label={`Skills (${draft.skills.length}/${availableSkills.length})`}>
+                  <Stack gap="xs">
+                    {availableSkills.map((skill) => (
+                      <Checkbox
+                        key={skill}
+                        label={skill}
+                        checked={draft.skills.includes(skill)}
+                        disabled={saving}
+                        onChange={(checked) => {
+                          const next = checked
+                            ? [...new Set([...draft.skills, skill])]
+                            : draft.skills.filter((s) => s !== skill)
+                          set(captainDraft, { ...draft, skills: next })
+                        }}
+                      />
+                    ))}
+                  </Stack>
+                </Field>
+              </Stack>
+            </Collapsible>
+            <Row gap="xs" wrap>
+              <Button
+                variant="solid"
+                icon="bot"
+                disabled={saving}
+                onPress={() => void prepareProjectCaptainAction()}
+              >
+                {saving ? 'Preparing…' : 'Confirm & watch for new bot'}
+              </Button>
+              <Button
+                variant="ghost"
+                icon="close"
+                disabled={saving}
+                onPress={() => set(captainDraft, null)}
+              >
+                Cancel
+              </Button>
+            </Row>
+          </Stack>
+        )}
+      </Stack>
+    </Card>
+  )
+}
+
 function SkillEditor({ draft, saving }: { draft: SkillEditorDraft; saving: boolean }) {
   return (
     <Card
@@ -1490,6 +2218,7 @@ function SkillEditor({ draft, saving }: { draft: SkillEditorDraft; saving: boole
 
 export default function Panel() {
   const data = read(snapshot)
+  const fleet = read(fleetState)
   const isLoading = read(loading)
   const tab = read(activeTab)
   const query = read(filterText).trim().toLowerCase()
@@ -1497,6 +2226,7 @@ export default function Panel() {
   const currentBusy = read(busyAction)
   const draft = read(editorDraft)
   const bDraft = read(botEditorDraft)
+  const cDraft = read(captainDraft)
   const sDraft = read(skillEditorDraft)
   const isSaving = read(savingEditor)
   const packBySlug = new Map(data.packs.map((p) => [p.slug, p]))
@@ -1518,24 +2248,27 @@ export default function Panel() {
       <Row justify="between" align="center">
         <Heading level={1}>Agent Packs</Heading>
         <Row gap="xs" align="center">
-          {data.syncing ? <Spinner label="Syncing packs" labelHidden /> : null}
-          <Button
-            variant="outline"
-            size="sm"
-            icon="add"
-            disabled={data.packs.length === 0 || isSaving}
-            onPress={() => (tab === 'bots' ? openCreateBot() : openCreateAgent())}
-          >
-            {tab === 'bots' ? 'New bot' : 'New'}
-          </Button>
+          {tab !== 'fleet' ? (
+            <Button
+              variant="outline"
+              size="sm"
+              icon="add"
+              disabled={data.packs.length === 0 || isSaving}
+              onPress={() => (tab === 'bots' ? openNewProjectCaptain() : openCreateAgent())}
+            >
+              {tab === 'bots' ? 'New Captain' : 'New'}
+            </Button>
+          ) : null}
           <IconButton
             icon="refresh"
-            label="Sync packs"
-            disabled={data.syncing}
-            onPress={() => void syncPacks()}
+            label={tab === 'fleet' ? 'Refresh fleet' : 'Sync packs'}
+            disabled={tab === 'fleet' ? currentBusy === 'fleet-refresh' : data.syncing}
+            onPress={() => void (tab === 'fleet' ? refreshFleet() : syncPacks())}
           />
         </Row>
       </Row>
+
+      {fleet.summaryPopoverOpen ? <FleetSummaryPopover fleet={fleet} /> : null}
 
       {activeNotice ? (
         <Callout
@@ -1552,20 +2285,6 @@ export default function Panel() {
         </Callout>
       ))}
 
-      {data.activeWorkspace ? (
-        <Callout
-          tone={data.activeWorkspace.matchedAgentSlug ? 'success' : 'neutral'}
-          title={`Workspace: ${data.activeWorkspace.name}`}
-          icon="branch"
-        >
-          <Text size="xs">
-            {data.activeWorkspace.matchedAgentSlug
-              ? `Auto-matches "${data.activeWorkspace.matchedAgentSlug}" in both Terminal and Chat UI modes.`
-              : 'Name a worktree <agent>-* (e.g. cody-fix) to auto-apply, or run/apply one below.'}
-          </Text>
-        </Callout>
-      ) : null}
-
       {isLoading ? (
         <Row gap="xs" align="center">
           <Spinner label="Loading packs" />
@@ -1578,9 +2297,22 @@ export default function Panel() {
           label="Agent Packs views"
           value={tab}
           onChange={(next) =>
-            set(activeTab, next === 'bots' ? 'bots' : next === 'packs' ? 'packs' : 'agents')
+            set(
+              activeTab,
+              next === 'agents'
+                ? 'agents'
+                : next === 'bots'
+                  ? 'bots'
+                  : next === 'packs'
+                    ? 'packs'
+                    : 'fleet'
+            )
           }
         >
+          <Tab value="fleet" label="Fleet" icon="activity">
+            <FleetTab fleet={fleet} busy={currentBusy} />
+          </Tab>
+
           <Tab value="agents" label={`Agents (${data.agents.length})`} icon="agent">
             <Stack gap="md">
               {draft ? (
@@ -1698,14 +2430,64 @@ export default function Panel() {
 
           <Tab value="bots" label={`Bots (${data.bots.length})`} icon="bot">
             <Stack gap="md">
-              {bDraft ? (
+              {data.pendingCaptain ? (
+                <Callout
+                  tone="warning"
+                  title={`Waiting for new bot: ${data.pendingCaptain.botName}`}
+                  icon="bot"
+                >
+                  <Stack gap="xs">
+                    <Text size="xs">
+                      In Orca&apos;s left Bots sidebar, click New bot → Name:{' '}
+                      <Code>{data.pendingCaptain.botName}</Code>, Agent:{' '}
+                      <Code>{data.pendingCaptain.harness}</Code> → Create. SOUL.md, skills,
+                      settings, and automations will sync automatically with no second click.
+                    </Text>
+                    <Row gap="xs">
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        icon="close"
+                        onPress={() => void cancelPendingCaptainAction()}
+                      >
+                        Cancel watch
+                      </Button>
+                    </Row>
+                  </Stack>
+                </Callout>
+              ) : null}
+
+              {cDraft ? (
+                <ProjectCaptainWizard draft={cDraft} data={data} saving={isSaving} />
+              ) : bDraft ? (
                 <BotEditor draft={bDraft} data={data} saving={isSaving} />
               ) : (
                 <Stack gap="md">
+                  <Row gap="xs" wrap>
+                    <Button
+                      variant="solid"
+                      size="sm"
+                      icon="bot"
+                      disabled={data.packs.length === 0 || isSaving}
+                      onPress={() => openNewProjectCaptain()}
+                    >
+                      New Captain for a project
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      icon="add"
+                      disabled={data.packs.length === 0 || isSaving}
+                      onPress={() => openCreateBot()}
+                    >
+                      New template
+                    </Button>
+                  </Row>
+
                   {data.bots.length === 0 ? (
                     <EmptyState
                       title="No pack bots yet"
-                      description="Add bots/<slug>/bot.md to a pack or click New bot above."
+                      description="Add bots/<slug>/bot.md to a pack or click New template above."
                       icon="bot"
                     />
                   ) : (
@@ -1730,7 +2512,7 @@ export default function Panel() {
                   >
                     {data.installedBots.length === 0 ? (
                       <Text muted size="xs">
-                        No bots created in Orca yet. Click New bot in Orca's left Bots sidebar, then click Sync bot from pack above.
+                        No bots created in Orca yet. Click New Captain for a project above.
                       </Text>
                     ) : (
                       <Stack gap="xs">
@@ -1739,11 +2521,14 @@ export default function Panel() {
                             <Stack gap="xs">
                               <Row gap="xs" wrap>
                                 <Badge tone="accent">{ib.agent}</Badge>
+                                {ib.linkedProject || ib.syncedProject ? (
+                                  <Badge tone="success">
+                                    project: {ib.linkedProject ?? ib.syncedProject}
+                                    {ib.linkedHost ? ` (${ib.linkedHost})` : ''}
+                                  </Badge>
+                                ) : null}
                                 {ib.syncedBotSlug ? (
                                   <Badge tone="neutral">pack: {ib.syncedBotSlug}</Badge>
-                                ) : null}
-                                {ib.syncedProject ? (
-                                  <Badge tone="neutral">{ib.syncedProject}</Badge>
                                 ) : null}
                               </Row>
                               {ib.soulPreview ? (
