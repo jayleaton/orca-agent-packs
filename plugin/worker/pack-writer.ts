@@ -3,8 +3,16 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
-import type { AgentFallbackSpec, McpServerSpec } from '../src/protocol'
-import { loadPackFromDir, parseAgentMarkdown, slugify, type LoadedPack, type PackAgent } from './pack-parser'
+import type { AgentFallbackSpec, BotAutomationSpec, McpServerSpec } from '../src/protocol'
+import {
+  loadPackFromDir,
+  parseAgentMarkdown,
+  parseBotMarkdown,
+  slugify,
+  type LoadedPack,
+  type PackAgent,
+  type PackBot
+} from './pack-parser'
 import { localPacksBaseDir } from './pack-sync'
 
 const execFileAsync = promisify(execFile)
@@ -99,12 +107,70 @@ export function serializeAgentMarkdown(input: AgentDraftInput): string {
   return lines.join('\n')
 }
 
+export interface BotDraftInput {
+  slug: string
+  name: string
+  description: string
+  harness: string
+  model?: string
+  effort?: string
+  skills: string[]
+  automations: BotAutomationSpec[]
+  soul: string
+}
+
+export function serializeBotMarkdown(input: BotDraftInput): string {
+  const lines: string[] = ['---']
+  lines.push(`name: ${yamlQuote(input.name.trim() || input.slug)}`)
+  if (input.description.trim()) {
+    lines.push(`description: ${yamlQuote(input.description.trim())}`)
+  }
+  lines.push(`harness: ${input.harness.trim() || 'claude'}`)
+  if (input.model?.trim()) {
+    lines.push(`model: ${yamlQuote(input.model.trim())}`)
+  }
+  if (input.effort?.trim()) {
+    lines.push(`effort: ${input.effort.trim()}`)
+  }
+  if (input.skills.length > 0) {
+    lines.push('skills:')
+    for (const skill of input.skills) {
+      lines.push(`  - ${skill}`)
+    }
+  }
+  if (input.automations.length > 0) {
+    lines.push('automations:')
+    for (const auto of input.automations) {
+      lines.push(`  - name: ${yamlQuote(auto.name)}`)
+      lines.push(`    schedule: ${yamlQuote(auto.schedule)}`)
+      lines.push(`    prompt: ${yamlQuote(auto.prompt)}`)
+      if (typeof auto.enabled === 'boolean') {
+        lines.push(`    enabled: ${auto.enabled}`)
+      }
+    }
+  }
+  lines.push('---', '')
+  const body = input.soul.trim()
+  if (body) {
+    lines.push(body, '')
+  }
+  return lines.join('\n')
+}
+
 export function overridesPackAgentsDir(packSlug: string, home = homedir()): string {
   return join(localPacksBaseDir(home), '.overrides', packSlug, 'agents')
 }
 
+export function overridesPackBotsDir(packSlug: string, home = homedir()): string {
+  return join(localPacksBaseDir(home), '.overrides', packSlug, 'bots')
+}
+
 export function overrideAgentFilePath(packSlug: string, agentSlug: string, home = homedir()): string {
   return join(overridesPackAgentsDir(packSlug, home), agentSlug, 'agent.md')
+}
+
+export function overrideBotFilePath(packSlug: string, botSlug: string, home = homedir()): string {
+  return join(overridesPackBotsDir(packSlug, home), botSlug, 'bot.md')
 }
 
 export function writeLocalAgentOverride(
@@ -115,6 +181,18 @@ export function writeLocalAgentOverride(
 ): string {
   const filePath = overrideAgentFilePath(packSlug, agentSlug, home)
   mkdirSync(join(overridesPackAgentsDir(packSlug, home), agentSlug), { recursive: true })
+  writeFileSync(filePath, markdown, 'utf8')
+  return filePath
+}
+
+export function writeLocalBotOverride(
+  packSlug: string,
+  botSlug: string,
+  markdown: string,
+  home = homedir()
+): string {
+  const filePath = overrideBotFilePath(packSlug, botSlug, home)
+  mkdirSync(join(overridesPackBotsDir(packSlug, home), botSlug), { recursive: true })
   writeFileSync(filePath, markdown, 'utf8')
   return filePath
 }
@@ -130,6 +208,17 @@ export function removeLocalAgentOverride(
   return true
 }
 
+export function removeLocalBotOverride(
+  packSlug: string,
+  botSlug: string,
+  home = homedir()
+): boolean {
+  const dir = join(overridesPackBotsDir(packSlug, home), botSlug)
+  if (!existsSync(dir)) return false
+  rmSync(dir, { recursive: true, force: true })
+  return true
+}
+
 export function loadPackWithOverrides(
   packDir: string,
   packSlug: string,
@@ -138,29 +227,51 @@ export function loadPackWithOverrides(
 ): LoadedPack {
   const base = loadPackFromDir(packDir, packSlug, packUrl)
   const overridesDir = overridesPackAgentsDir(packSlug, home)
-  if (!existsSync(overridesDir)) {
-    return base
-  }
+  const botOverridesDir = overridesPackBotsDir(packSlug, home)
   const bySlug = new Map<string, PackAgent>(base.agents.map((a) => [a.slug, a]))
+  const botsBySlug = new Map<string, PackBot>(base.bots.map((b) => [b.slug, b]))
   let packHasLocalChanges = false
-  for (const entry of readdirSync(overridesDir, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue
-    const filePath = join(overridesDir, entry.name, 'agent.md')
-    if (!existsSync(filePath)) continue
-    try {
-      const parsed = parseAgentMarkdown(readFileSync(filePath, 'utf8'), entry.name, packSlug, packUrl)
-      if (parsed) {
-        bySlug.set(parsed.slug, { ...parsed, hasLocalChanges: true })
-        packHasLocalChanges = true
+
+  if (existsSync(overridesDir)) {
+    for (const entry of readdirSync(overridesDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue
+      const filePath = join(overridesDir, entry.name, 'agent.md')
+      if (!existsSync(filePath)) continue
+      try {
+        const parsed = parseAgentMarkdown(readFileSync(filePath, 'utf8'), entry.name, packSlug, packUrl)
+        if (parsed) {
+          bySlug.set(parsed.slug, { ...parsed, hasLocalChanges: true })
+          packHasLocalChanges = true
+        }
+      } catch {
+        // Ignore unreadable override.
       }
-    } catch {
-      // Ignore unreadable override.
     }
   }
+
+  if (existsSync(botOverridesDir)) {
+    for (const entry of readdirSync(botOverridesDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue
+      const filePath = join(botOverridesDir, entry.name, 'bot.md')
+      if (!existsSync(filePath)) continue
+      try {
+        const parsed = parseBotMarkdown(readFileSync(filePath, 'utf8'), entry.name, packSlug, packUrl)
+        if (parsed) {
+          botsBySlug.set(parsed.slug, { ...parsed, hasLocalChanges: true })
+          packHasLocalChanges = true
+        }
+      } catch {
+        // Ignore unreadable override.
+      }
+    }
+  }
+
   const agents = [...bySlug.values()].sort((a, b) => a.slug.localeCompare(b.slug))
+  const bots = [...botsBySlug.values()].sort((a, b) => a.slug.localeCompare(b.slug))
   return {
     ...base,
     agents,
+    bots,
     hasLocalChanges: packHasLocalChanges
   }
 }
@@ -206,7 +317,7 @@ async function resetCloneCleanly(dir: string, defaultBranch: string): Promise<vo
     await gitIn(dir, ['reset', '--hard', `origin/${defaultBranch}`]).catch(() =>
       gitIn(dir, ['reset', '--hard', 'HEAD~1']).catch(() => undefined)
     )
-    await gitIn(dir, ['clean', '-fd', 'agents'])
+    await gitIn(dir, ['clean', '-fd', 'agents', 'bots'])
   } catch {
     // Best-effort cleanup.
   }
@@ -389,6 +500,165 @@ export async function saveAgentToPack(args: {
       pushed: false,
       hasLocalChanges: true,
       message: `Saved "${slug}" as local override (push unavailable: ${firstLine}).`
+    }
+  }
+}
+
+export async function saveBotToPack(args: {
+  packDir: string
+  packSlug: string
+  packUrl: string
+  input: BotDraftInput
+  originalSlug?: string
+  home?: string
+}): Promise<SaveAgentResult> {
+  const { packDir, packSlug, input, originalSlug } = args
+  const home = args.home ?? homedir()
+  const slug = slugify(input.slug || input.name)
+  if (!slug) {
+    throw new Error('Bot slug or name is required.')
+  }
+  const markdown = serializeBotMarkdown({ ...input, slug })
+  const isGitRepo = existsSync(join(packDir, '.git'))
+
+  if (!isGitRepo) {
+    writeLocalBotOverride(packSlug, slug, markdown, home)
+    return {
+      slug,
+      pushed: false,
+      hasLocalChanges: true,
+      message: `Saved bot "${slug}" as a local override (pack directory is not a git clone).`
+    }
+  }
+
+  const defaultBranch = await getCurrentBranch(packDir)
+  await gitIn(packDir, ['pull', '--ff-only', '-q']).catch(() => undefined)
+
+  const targetDir = join(packDir, 'bots', slug)
+  const targetFile = join(targetDir, 'bot.md')
+  mkdirSync(targetDir, { recursive: true })
+  writeFileSync(targetFile, markdown, 'utf8')
+
+  const relPath = `bots/${slug}/bot.md`
+  await gitIn(packDir, ['add', relPath])
+
+  if (originalSlug && slugify(originalSlug) !== slug) {
+    const oldSlug = slugify(originalSlug)
+    const oldFile = join(packDir, 'bots', oldSlug, 'bot.md')
+    if (existsSync(oldFile)) {
+      await gitIn(packDir, ['rm', '-f', `bots/${oldSlug}/bot.md`]).catch(() => undefined)
+    }
+  }
+
+  let hasStagedChanges = true
+  try {
+    await gitIn(packDir, ['diff', '--cached', '--quiet'])
+    hasStagedChanges = false
+  } catch {
+    hasStagedChanges = true
+  }
+
+  if (!hasStagedChanges) {
+    removeLocalBotOverride(packSlug, slug, home)
+    const { stdout } = await gitIn(packDir, ['rev-parse', '--short', 'HEAD']).catch(() => ({
+      stdout: ''
+    }))
+    return {
+      slug,
+      pushed: true,
+      commitSha: stdout.trim() || undefined,
+      hasLocalChanges: false,
+      message: `No changes needed for bot "${slug}" (already matches ${packSlug}).`
+    }
+  }
+
+  const authorArgs = await ensureGitAuthorArgs(packDir)
+  const verb = originalSlug ? 'Update' : 'Add'
+  const commitMsg = `${verb} bot ${slug}`
+  await gitIn(packDir, [...authorArgs, 'commit', '-m', commitMsg])
+  const commitSha = (await gitIn(packDir, ['rev-parse', 'HEAD'])).stdout.trim()
+  const shortSha = commitSha.slice(0, 7)
+
+  try {
+    await gitIn(packDir, ['push', 'origin', defaultBranch], 25_000)
+    removeLocalBotOverride(packSlug, slug, home)
+    return {
+      slug,
+      pushed: true,
+      commitSha,
+      hasLocalChanges: false,
+      message: `Saved & pushed bot "${slug}" (${shortSha}) to ${packSlug}.`
+    }
+  } catch (pushError) {
+    const errText =
+      pushError instanceof Error
+        ? `${pushError.message}\n${(pushError as { stderr?: string }).stderr ?? ''}`
+        : String(pushError)
+
+    if (looksLikeProtectedBranchRejection(errText)) {
+      const prBranch = `pack-edit/bot-${slug}-${Date.now().toString(36)}`
+      try {
+        await gitIn(packDir, ['checkout', '-b', prBranch])
+        await gitIn(packDir, ['push', '-u', 'origin', prBranch], 25_000)
+        const createRes = await execFileAsync(
+          'gh',
+          [
+            'pr',
+            'create',
+            '--base',
+            defaultBranch,
+            '--head',
+            prBranch,
+            '--title',
+            commitMsg,
+            '--body',
+            `Updated \`${relPath}\` from the Orca Agent Packs panel.`
+          ],
+          { cwd: packDir, timeout: 25_000 }
+        )
+        const prUrl = createRes.stdout.trim().split(/\r?\n/).pop()?.trim() || ''
+        await execFileAsync(
+          'gh',
+          ['pr', 'merge', prUrl || prBranch, '--squash', '--delete-branch', '--match-head-commit', commitSha],
+          { cwd: packDir, timeout: 25_000 }
+        )
+        await gitIn(packDir, ['fetch', 'origin', defaultBranch, '-q'])
+        await gitIn(packDir, ['checkout', '-B', defaultBranch, `origin/${defaultBranch}`])
+        await gitIn(packDir, ['branch', '-D', prBranch]).catch(() => undefined)
+        const mergedSha = (await gitIn(packDir, ['rev-parse', 'HEAD'])).stdout.trim()
+        removeLocalBotOverride(packSlug, slug, home)
+        return {
+          slug,
+          pushed: true,
+          viaPr: true,
+          prUrl: prUrl || undefined,
+          commitSha: mergedSha,
+          hasLocalChanges: false,
+          message: `Saved & merged bot "${slug}" (${mergedSha.slice(0, 7)}) via PR into ${packSlug}.`
+        }
+      } catch (prError) {
+        await gitIn(packDir, ['checkout', '-f', defaultBranch]).catch(() => undefined)
+        await gitIn(packDir, ['branch', '-D', prBranch]).catch(() => undefined)
+        await resetCloneCleanly(packDir, defaultBranch)
+        writeLocalBotOverride(packSlug, slug, markdown, home)
+        const reason = prError instanceof Error ? prError.message : String(prError)
+        return {
+          slug,
+          pushed: false,
+          hasLocalChanges: true,
+          message: `Saved bot "${slug}" as local override (could not merge PR: ${reason.split('\n')[0]}).`
+        }
+      }
+    }
+
+    await resetCloneCleanly(packDir, defaultBranch)
+    writeLocalBotOverride(packSlug, slug, markdown, home)
+    const firstLine = errText.trim().split(/\r?\n/)[0] || 'push failed'
+    return {
+      slug,
+      pushed: false,
+      hasLocalChanges: true,
+      message: `Saved bot "${slug}" as local override (push unavailable: ${firstLine}).`
     }
   }
 }

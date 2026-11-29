@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
-import type { AgentFallbackSpec, McpServerSpec } from '../src/protocol'
+import type { AgentFallbackSpec, BotAutomationSpec, McpServerSpec } from '../src/protocol'
 
 export interface PackAgent {
   slug: string
@@ -19,11 +19,27 @@ export interface PackAgent {
   hasLocalChanges?: boolean
 }
 
+export interface PackBot {
+  slug: string
+  name: string
+  description: string
+  harness: string
+  model?: string
+  effort?: string
+  skills: string[]
+  automations: BotAutomationSpec[]
+  soul: string
+  packSlug: string
+  packUrl: string
+  hasLocalChanges?: boolean
+}
+
 export interface LoadedPack {
   slug: string
   url: string
   dir: string
   agents: PackAgent[]
+  bots: PackBot[]
   skills: string[]
   hasLocalChanges?: boolean
 }
@@ -333,6 +349,55 @@ export function parseAgentMarkdown(
   }
 }
 
+function normalizeAutomations(raw: unknown): BotAutomationSpec[] {
+  if (!Array.isArray(raw)) return []
+  const result: BotAutomationSpec[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const rec = item as Record<string, unknown>
+    const name = typeof rec.name === 'string' ? rec.name.trim() : ''
+    const schedule = typeof rec.schedule === 'string' ? rec.schedule.trim() : ''
+    const prompt = typeof rec.prompt === 'string' ? rec.prompt.trim() : ''
+    if (!name || !schedule || !prompt) continue
+    result.push({
+      name,
+      schedule,
+      prompt,
+      ...(typeof rec.enabled === 'boolean' ? { enabled: rec.enabled } : {})
+    })
+  }
+  return result
+}
+
+export function parseBotMarkdown(
+  markdown: string,
+  dirName: string,
+  packSlug: string,
+  packUrl: string
+): PackBot | null {
+  const { data, body } = parseFrontmatter(markdown)
+  const slug = slugify(dirName)
+  if (!slug) return null
+  const harness = typeof data.harness === 'string' && data.harness.trim() ? data.harness.trim() : 'claude'
+  const name = typeof data.name === 'string' && data.name.trim() ? data.name.trim() : dirName
+  const description = typeof data.description === 'string' ? data.description.trim() : ''
+  const model = typeof data.model === 'string' && data.model.trim() ? data.model.trim() : undefined
+  const effort = typeof data.effort === 'string' && data.effort.trim() ? data.effort.trim() : undefined
+  return {
+    slug,
+    name,
+    description,
+    harness,
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
+    skills: normalizeStringList(data.skills),
+    automations: normalizeAutomations(data.automations),
+    soul: body,
+    packSlug,
+    packUrl
+  }
+}
+
 export function loadPackFromDir(packDir: string, packSlug: string, packUrl: string): LoadedPack {
   const skillsDir = join(packDir, 'skills')
   const skills: string[] = []
@@ -364,5 +429,23 @@ export function loadPackFromDir(packDir: string, packSlug: string, packUrl: stri
     agents.sort((a, b) => a.slug.localeCompare(b.slug))
   }
 
-  return { slug: packSlug, url: packUrl, dir: packDir, agents, skills }
+  const botsDir = join(packDir, 'bots')
+  const bots: PackBot[] = []
+  if (existsSync(botsDir) && statSync(botsDir).isDirectory()) {
+    for (const entry of readdirSync(botsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue
+      const botFile = join(botsDir, entry.name, 'bot.md')
+      if (!existsSync(botFile)) continue
+      try {
+        const content = readFileSync(botFile, 'utf8')
+        const parsed = parseBotMarkdown(content, entry.name, packSlug, packUrl)
+        if (parsed) bots.push(parsed)
+      } catch {
+        // Ignore unreadable bot file so other bots still load.
+      }
+    }
+    bots.sort((a, b) => a.slug.localeCompare(b.slug))
+  }
+
+  return { slug: packSlug, url: packUrl, dir: packDir, agents, bots, skills }
 }

@@ -12,6 +12,13 @@ export interface AgentFallbackSpec {
   effort?: string
 }
 
+export interface BotAutomationSpec {
+  name: string
+  schedule: string
+  prompt: string
+  enabled?: boolean
+}
+
 export interface PackAgentSummary {
   slug: string
   name: string
@@ -30,6 +37,31 @@ export interface PackAgentSummary {
   hasLocalChanges: boolean
 }
 
+export interface PackBotSummary {
+  slug: string
+  name: string
+  description: string
+  harness: string
+  model?: string
+  effort?: string
+  skills: string[]
+  automations: BotAutomationSpec[]
+  packSlug: string
+  packUrl: string
+  soul: string
+  soulPreview: string
+  hasLocalChanges: boolean
+}
+
+export interface InstalledOrcaBotSummary {
+  id: string
+  name: string
+  folder: string
+  folderPath: string
+  agent: string
+  soulPreview: string
+}
+
 export interface PackSummary {
   slug: string
   url: string
@@ -37,6 +69,7 @@ export interface PackSummary {
   error?: string
   lastSyncedAt?: number
   agentCount: number
+  botCount: number
   skillCount: number
   skills: string[]
   hasLocalChanges: boolean
@@ -46,12 +79,15 @@ export interface PacksSnapshot {
   packUrlsText: string
   packs: PackSummary[]
   agents: PackAgentSummary[]
+  bots: PackBotSummary[]
+  installedBots: InstalledOrcaBotSummary[]
   syncing: boolean
   selectedAgentSlug: string | null
   activeWorkspace: {
     id: string
     name: string
     branch: string
+    projectName?: string
     matchedAgentSlug: string | null
   } | null
 }
@@ -78,6 +114,31 @@ export interface SaveAgentResponse {
   prUrl?: string
   commitSha?: string
   hasLocalChanges: boolean
+  message: string
+}
+
+export interface SaveBotRequest {
+  packSlug: string
+  originalSlug?: string
+  slug: string
+  name: string
+  description: string
+  harness: string
+  model?: string
+  effort?: string
+  skills: string[]
+  automations: BotAutomationSpec[]
+  soul: string
+}
+
+export interface SyncBotActionResponse {
+  snapshot: PacksSnapshot
+  synced: boolean
+  needsUiCreation?: boolean
+  suggestedName: string
+  harness: string
+  botFolder?: string
+  automationsCreated?: number
   message: string
 }
 
@@ -128,6 +189,22 @@ declare module 'orca' {
     'packs.resetAgentOverride': {
       input: { packSlug: string; slug: string }
       output: PacksSnapshot
+    }
+    'packs.saveBot': {
+      input: SaveBotRequest
+      output: SaveAgentResponse
+    }
+    'packs.resetBotOverride': {
+      input: { packSlug: string; slug: string }
+      output: PacksSnapshot
+    }
+    'packs.createProjectBot': {
+      input: { slug: string; projectName?: string }
+      output: SyncBotActionResponse
+    }
+    'packs.syncBot': {
+      input: { slug: string; botFolder?: string; projectName?: string }
+      output: SyncBotActionResponse
     }
   }
   interface PluginPanelEvents {
