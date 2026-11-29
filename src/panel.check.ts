@@ -303,7 +303,7 @@ const LOADED_STATE = {
 
 const LOADED_FLEET = {
   updatedAt: 1795930200000,
-  counts: { running: 2, needsYou: 1, waiting: 0, failed: 0, doneToday: 3 },
+  counts: { running: 2, needsYou: 1, waiting: 0, failed: 0, doneToday: 4 },
   bots: [
     {
       botId: 'bot-1',
@@ -313,6 +313,7 @@ const LOADED_FLEET = {
       environment: 'local',
       activeWorkers: 2,
       maxParallelWorkers: 10,
+      counts: { running: 2, waiting: 0, needsYou: 1, failed: 0 },
       items: [
         {
           uid: 'item-2',
@@ -361,8 +362,77 @@ const LOADED_FLEET = {
             }
           ],
           updatedAt: 1795930190000
+        },
+        {
+          uid: 'item-1',
+          number: 1,
+          title: 'Initial CI setup',
+          status: 'done' as const,
+          environment: 'local',
+          botName: 'Captain (demo-app)',
+          workers: [
+            {
+              id: 'ctx_0',
+              dispatchId: 'ctx_0',
+              agentSlug: 'coder',
+              agentName: 'Coder',
+              harness: 'claude',
+              worktreeName: 'coder-ci',
+              host: 'workstation',
+              environment: 'local',
+              state: 'done' as const,
+              startedAt: 1795920000000,
+              settledAt: 1795920180000
+            }
+          ],
+          updatedAt: 1795920180000,
+          closedAt: 1795920180000
+        },
+        {
+          uid: 'item-0',
+          number: 0,
+          title: 'Scaffold API routes',
+          status: 'done' as const,
+          environment: 'local',
+          botName: 'Captain (demo-app)',
+          workers: [],
+          updatedAt: 1795918000000,
+          closedAt: 1795918000000
         }
       ]
+    },
+    {
+      botId: 'bot-2',
+      botName: 'Captain (web-app)',
+      projectName: 'web-app',
+      host: 'workstation',
+      environment: 'local',
+      activeWorkers: 0,
+      maxParallelWorkers: 10,
+      counts: { running: 0, waiting: 0, needsYou: 0, failed: 0 },
+      items: [
+        {
+          uid: 'item-web-1',
+          number: 4,
+          title: 'Landing page polish',
+          status: 'done' as const,
+          environment: 'local',
+          botName: 'Captain (web-app)',
+          workers: [],
+          updatedAt: 1795925000000,
+          closedAt: 1795925000000
+        }
+      ]
+    },
+    {
+      botId: 'bot-pack',
+      botName: 'Pack Bot',
+      host: 'workstation',
+      environment: 'local',
+      activeWorkers: 0,
+      maxParallelWorkers: 10,
+      counts: { running: 0, waiting: 0, needsYou: 0, failed: 0 },
+      items: []
     }
   ],
   hosts: [
@@ -399,7 +469,7 @@ const LOADED_FLEET = {
       drifted: false
     }
   ],
-  summaryPopoverOpen: true
+  summaryPopoverOpen: false
 }
 
 export default defineCheck({
@@ -415,6 +485,13 @@ export default defineCheck({
       'packs.state': LOADED_STATE,
       'packs.panelOpened': LOADED_STATE,
       'fleet.state': LOADED_FLEET
+    }
+  },
+  fleetExpanded: {
+    requests: {
+      'packs.state': LOADED_STATE,
+      'packs.panelOpened': LOADED_STATE,
+      'fleet.state': { ...LOADED_FLEET, defaultExpandedBotIds: ['bot-1'] }
     }
   },
   twoPacks: {

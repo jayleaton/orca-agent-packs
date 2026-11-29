@@ -1939,6 +1939,215 @@ function itemStatusLabel(status: string): string {
   return status
 }
 
+const FLEET_HISTORY_LIMIT = 5
+
+function isHistoryItem(item: FleetBotGroup['items'][number]): boolean {
+  return item.status === 'done' || item.status === 'canceled'
+}
+
+function deriveBotCounts(bot: FleetBotGroup): {
+  running: number
+  waiting: number
+  needsYou: number
+  failed: number
+} {
+  if (bot.counts) return bot.counts
+  let running = 0
+  let waiting = 0
+  let needsYou = 0
+  let failed = 0
+  for (const item of bot.items) {
+    if (isHistoryItem(item)) continue
+    if (item.status === 'needs_you') needsYou += 1
+    else if (item.status === 'waiting') waiting += 1
+    for (const w of item.workers) {
+      if (w.state === 'running') running += 1
+      else if (w.state === 'failed') failed += 1
+      else if (w.state === 'needs-you' && item.status !== 'needs_you') needsYou += 1
+      else if (w.state === 'waiting' && item.status !== 'waiting') waiting += 1
+    }
+  }
+  return { running, waiting, needsYou, failed }
+}
+
+function FleetWorkerList({
+  title,
+  workers,
+  busy
+}: {
+  title: string
+  workers: FleetWorkerRow[]
+  busy: string | null
+}) {
+  if (workers.length === 0) return null
+  return (
+    <List label={`Workers for ${title}`}>
+      {workers.map((w) => {
+        const harnessPart = w.harness?.trim() || ''
+        const modelBase = w.model
+          ? `${harnessPart ? `${harnessPart}/` : ''}${w.model}${w.effort ? ` · ${w.effort}` : ''}`
+          : harnessPart
+        const modelPart = modelBase
+          ? w.actualSource === 'configured'
+            ? `${modelBase} (configured)`
+            : modelBase
+          : ''
+        const elapsed =
+          w.settledAt || (w.state !== 'failed' && w.state !== 'done')
+            ? formatElapsed(w.startedAt, w.settledAt)
+            : ''
+        const runsTag = w.dispatchCount && w.dispatchCount > 1 ? `×${w.dispatchCount}` : ''
+        const descParts = [
+          ...(w.mismatchWarning ? [`⚠ ${w.mismatchWarning}`] : []),
+          w.worktreeName,
+          w.host,
+          ...(elapsed ? [elapsed] : []),
+          ...(modelPart ? [modelPart] : []),
+          ...(runsTag ? [runsTag] : []),
+          ...(w.note ? [w.note] : [])
+        ]
+        return (
+          <ListItem
+            key={w.id}
+            title={`${w.agentName} (${w.state})${w.mismatchWarning ? ' · ⚠ mismatch' : ''}`}
+            description={descParts.join(' · ')}
+            icon={
+              w.state === 'failed'
+                ? 'error'
+                : w.mismatchWarning || w.state === 'needs-you'
+                  ? 'warning'
+                  : w.state === 'running'
+                    ? 'play'
+                    : w.state === 'done'
+                      ? 'check'
+                      : 'pause'
+            }
+            disabled={Boolean(busy)}
+            onPress={() =>
+              void openWorkerThreadAction({
+                workspaceId: w.workspaceId,
+                terminalId: w.terminalId,
+                worktreeName: w.worktreeName,
+                environment: w.environment
+              })
+            }
+          />
+        )
+      })}
+    </List>
+  )
+}
+
+function FleetItemRow({
+  botName,
+  item,
+  showWorkers,
+  busy
+}: {
+  botName: string
+  item: FleetBotGroup['items'][number]
+  showWorkers: boolean
+  busy: string | null
+}) {
+  return (
+    <Stack gap="xs">
+      {item.status === 'needs_you' && item.gate ? (
+        <Callout
+          tone="danger"
+          title={`Needs you${item.number ? ` · #${item.number}` : ''}: ${item.title}`}
+          icon="warning"
+        >
+          <Stack gap="xs">
+            {item.gate.context ? (
+              <Text muted size="xs">
+                {item.gate.context}
+              </Text>
+            ) : null}
+            <Text size="xs" weight="semibold">
+              {item.gate.prompt}
+            </Text>
+            <Row gap="xs" wrap>
+              {item.gate.options.map((opt) => (
+                <Button
+                  key={opt.label}
+                  variant={opt.recommended ? 'solid' : 'outline'}
+                  size="sm"
+                  disabled={Boolean(busy)}
+                  onPress={() => void answerGateAction(item.gate!, opt.label)}
+                >
+                  {opt.label}
+                </Button>
+              ))}
+              {item.gate.options.length === 0 ? (
+                <Button
+                  variant="solid"
+                  size="sm"
+                  disabled={Boolean(busy)}
+                  onPress={() => void answerGateAction(item.gate!, 'Approved')}
+                >
+                  Approve
+                </Button>
+              ) : null}
+              <Button
+                variant="ghost"
+                size="sm"
+                icon="open-external"
+                disabled={Boolean(busy)}
+                onPress={() =>
+                  void openWorkerThreadAction({
+                    workspaceId: item.gate?.threadWorkspaceId,
+                    terminalId: item.gate?.threadTerminalId,
+                    botName,
+                    environment: item.environment
+                  })
+                }
+              >
+                Open thread
+              </Button>
+            </Row>
+          </Stack>
+        </Callout>
+      ) : (
+        <Row gap="xs" align="center" wrap>
+          <Badge
+            tone={
+              item.status === 'in_progress'
+                ? 'accent'
+                : item.status === 'waiting'
+                  ? 'warning'
+                  : item.status === 'done'
+                    ? 'success'
+                    : 'neutral'
+            }
+          >
+            {itemStatusLabel(item.status)}
+          </Badge>
+          <Text size="sm" weight="medium">
+            {item.number ? `#${item.number} ` : ''}
+            {item.title}
+          </Text>
+          {!showWorkers && item.workers.length > 0 ? (
+            <Text muted size="xs">
+              · {item.workers.length} {item.workers.length === 1 ? 'worker' : 'workers'}
+            </Text>
+          ) : null}
+        </Row>
+      )}
+
+      {item.waitNote ? (
+        <Text muted size="xs">
+          Waiting: {item.waitNote}
+        </Text>
+      ) : null}
+
+      {showWorkers ? <FleetWorkerList title={item.title} workers={item.workers} busy={busy} /> : null}
+    </Stack>
+  )
+}
+
+const expandedFleetBotsState = atom<Record<string, boolean>>('fleet-expanded-bots', {})
+const expandedFleetHistoryState = atom<Record<string, boolean>>('fleet-expanded-history', {})
+
 function FleetTab({
   fleet,
   busy
@@ -1947,6 +2156,20 @@ function FleetTab({
   busy: string | null
 }) {
   const { counts, bots } = fleet
+  const expandedBots = read(expandedFleetBotsState)
+  const expandedHistory = read(expandedFleetHistoryState)
+  const defaultExpandedSet = new Set(fleet.defaultExpandedBotIds ?? [])
+
+  const toggleBot = (botId: string) => {
+    const cur = read(expandedFleetBotsState)
+    const wasOpen = botId in cur ? Boolean(cur[botId]) : defaultExpandedSet.has(botId)
+    set(expandedFleetBotsState, { ...cur, [botId]: !wasOpen })
+  }
+  const toggleHistory = (botId: string) => {
+    const cur = read(expandedFleetHistoryState)
+    set(expandedFleetHistoryState, { ...cur, [botId]: !cur[botId] })
+  }
+
   return (
     <Stack gap="md">
       <Row gap="xs" wrap>
@@ -1964,175 +2187,104 @@ function FleetTab({
           icon="activity"
         />
       ) : (
-        <Stack gap="md">
-          {bots.map((bot: FleetBotGroup) => (
-            <Card
-              key={bot.botId}
-              title={bot.projectName ? `${bot.botName} · ${bot.projectName}` : bot.botName}
-              description={`${bot.activeWorkers} / ${bot.maxParallelWorkers} active workers · ${bot.host}`}
-            >
-              <Stack gap="sm">
-                <Row gap="xs" wrap>
-                  <Badge tone={bot.activeWorkers > 0 ? 'accent' : 'neutral'}>
-                    {bot.activeWorkers} / {bot.maxParallelWorkers}
-                  </Badge>
-                  <Badge tone="neutral">{bot.host}</Badge>
-                </Row>
+        <Stack gap="sm">
+          {bots.map((bot: FleetBotGroup) => {
+            const botCounts = deriveBotCounts(bot)
+            const activeItems = bot.items.filter((it) => !isHistoryItem(it))
+            const historyItems = bot.items.filter((it) => isHistoryItem(it)).slice(0, FLEET_HISTORY_LIMIT)
+            const isExpanded =
+              bot.botId in expandedBots
+                ? Boolean(expandedBots[bot.botId])
+                : defaultExpandedSet.has(bot.botId)
+            const isHistoryOpen = Boolean(expandedHistory[bot.botId])
+            const title = bot.projectName ? `${bot.botName} · ${bot.projectName}` : bot.botName
+            const statParts: string[] = [
+              bot.host,
+              `${bot.activeWorkers}/${bot.maxParallelWorkers} slots`
+            ]
+            if (botCounts.running > 0) statParts.push(`${botCounts.running} running`)
+            if (botCounts.needsYou > 0) statParts.push(`${botCounts.needsYou} needs you`)
+            if (botCounts.waiting > 0) statParts.push(`${botCounts.waiting} waiting`)
+            if (botCounts.failed > 0) statParts.push(`${botCounts.failed} failed`)
+            if (
+              botCounts.running === 0 &&
+              botCounts.needsYou === 0 &&
+              botCounts.waiting === 0 &&
+              botCounts.failed === 0
+            ) {
+              statParts.push(historyItems.length > 0 ? `Idle · ${historyItems.length} recent` : 'Idle')
+            }
 
-                {bot.items.length === 0 ? (
-                  <Text muted size="xs">
-                    No active or today&apos;s jobs for {bot.botName}.
-                  </Text>
-                ) : (
-                  <Stack gap="sm">
-                    {bot.items.map((item) => (
-                      <Stack key={item.uid} gap="xs">
-                        {item.status === 'needs_you' && item.gate ? (
-                          <Callout
-                            tone="danger"
-                            title={`Needs you${item.number ? ` · #${item.number}` : ''}: ${item.title}`}
-                            icon="warning"
-                          >
-                            <Stack gap="xs">
-                              {item.gate.context ? (
-                                <Text muted size="xs">
-                                  {item.gate.context}
-                                </Text>
-                              ) : null}
-                              <Text size="xs" weight="semibold">
-                                {item.gate.prompt}
-                              </Text>
-                              <Row gap="xs" wrap>
-                                {item.gate.options.map((opt) => (
-                                  <Button
-                                    key={opt.label}
-                                    variant={opt.recommended ? 'solid' : 'outline'}
-                                    size="sm"
-                                    disabled={Boolean(busy)}
-                                    onPress={() => void answerGateAction(item.gate!, opt.label)}
-                                  >
-                                    {opt.label}
-                                  </Button>
-                                ))}
-                                {item.gate.options.length === 0 ? (
-                                  <Button
-                                    variant="solid"
-                                    size="sm"
-                                    disabled={Boolean(busy)}
-                                    onPress={() => void answerGateAction(item.gate!, 'Approved')}
-                                  >
-                                    Approve
-                                  </Button>
-                                ) : null}
-                                <Button
-                                  variant="ghost"
-                                  size="sm"
-                                  icon="open-external"
-                                  disabled={Boolean(busy)}
-                                  onPress={() =>
-                                    void openWorkerThreadAction({
-                                      workspaceId: item.gate?.threadWorkspaceId,
-                                      terminalId: item.gate?.threadTerminalId,
-                                      botName: bot.botName,
-                                      environment: item.environment
-                                    })
-                                  }
-                                >
-                                  Open thread
-                                </Button>
-                              </Row>
-                            </Stack>
-                          </Callout>
-                        ) : (
-                          <Row gap="xs" align="center" wrap>
-                            <Badge
-                              tone={
-                                item.status === 'in_progress'
-                                  ? 'accent'
-                                  : item.status === 'waiting'
-                                    ? 'warning'
-                                    : item.status === 'done'
-                                      ? 'success'
-                                      : 'neutral'
-                              }
-                            >
-                              {itemStatusLabel(item.status)}
-                            </Badge>
-                            <Text size="sm" weight="medium">
-                              {item.number ? `#${item.number} ` : ''}
-                              {item.title}
-                            </Text>
-                          </Row>
-                        )}
+            return (
+              <Card key={bot.botId}>
+                <Stack gap="xs">
+                  <List label={`Bot ${bot.botName}`}>
+                    <ListItem
+                      title={title}
+                      description={statParts.join(' · ')}
+                      icon={
+                        botCounts.needsYou > 0 || botCounts.failed > 0
+                          ? 'warning'
+                          : botCounts.running > 0
+                            ? 'play'
+                            : botCounts.waiting > 0
+                              ? 'pause'
+                              : 'bot'
+                      }
+                      onPress={() => toggleBot(bot.botId)}
+                    />
+                  </List>
 
-                        {item.waitNote ? (
-                          <Text muted size="xs">
-                            Waiting: {item.waitNote}
-                          </Text>
-                        ) : null}
+                  {activeItems.length > 0 ? (
+                    <Stack gap="xs">
+                      {activeItems.map((item) => (
+                        <FleetItemRow
+                          key={item.uid}
+                          botName={bot.botName}
+                          item={item}
+                          showWorkers={isExpanded}
+                          busy={busy}
+                        />
+                      ))}
+                    </Stack>
+                  ) : isExpanded ? (
+                    <Text muted size="xs">
+                      No active jobs for {bot.botName}.
+                    </Text>
+                  ) : null}
 
-                        {item.workers.length > 0 ? (
-                          <List label={`Workers for ${item.title}`}>
-                            {item.workers.map((w) => {
-                              const harnessPart = w.harness?.trim() || ''
-                              const modelBase = w.model
-                                ? `${harnessPart ? `${harnessPart}/` : ''}${w.model}${w.effort ? ` · ${w.effort}` : ''}`
-                                : harnessPart
-                              const modelPart = modelBase
-                                ? w.actualSource === 'configured'
-                                  ? `${modelBase} (configured)`
-                                  : modelBase
-                                : ''
-                              const elapsed =
-                                w.settledAt || (w.state !== 'failed' && w.state !== 'done')
-                                  ? formatElapsed(w.startedAt, w.settledAt)
-                                  : ''
-                              const descParts = [
-                                ...(w.mismatchWarning ? [`⚠ ${w.mismatchWarning}`] : []),
-                                w.worktreeName,
-                                w.host,
-                                ...(elapsed ? [elapsed] : []),
-                                ...(modelPart ? [modelPart] : []),
-                                ...(w.note ? [w.note] : [])
-                              ]
-                              const desc = descParts.join(' · ')
-                              return (
-                                <ListItem
-                                  key={w.id}
-                                  title={`${w.agentName} (${w.state})${w.mismatchWarning ? ' · ⚠ mismatch' : ''}`}
-                                  description={desc}
-                                  icon={
-                                    w.state === 'failed'
-                                      ? 'error'
-                                      : w.mismatchWarning || w.state === 'needs-you'
-                                        ? 'warning'
-                                        : w.state === 'running'
-                                          ? 'play'
-                                          : w.state === 'done'
-                                            ? 'check'
-                                            : 'pause'
-                                  }
-                                  disabled={Boolean(busy)}
-                                  onPress={() =>
-                                    void openWorkerThreadAction({
-                                      workspaceId: w.workspaceId,
-                                      terminalId: w.terminalId,
-                                      worktreeName: w.worktreeName,
-                                      environment: w.environment
-                                    })
-                                  }
-                                />
-                              )
-                            })}
-                          </List>
-                        ) : null}
-                      </Stack>
-                    ))}
-                  </Stack>
-                )}
-              </Stack>
-            </Card>
-          ))}
+                  {isExpanded && historyItems.length > 0 ? (
+                    <Stack gap="xs">
+                      <Row gap="xs" align="center">
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onPress={() => toggleHistory(bot.botId)}
+                        >
+                          {isHistoryOpen
+                            ? `Hide history (${historyItems.length})`
+                            : `History (${historyItems.length})`}
+                        </Button>
+                      </Row>
+                      {isHistoryOpen ? (
+                        <Stack gap="xs">
+                          {historyItems.map((item) => (
+                            <FleetItemRow
+                              key={item.uid}
+                              botName={bot.botName}
+                              item={item}
+                              showWorkers
+                              busy={busy}
+                            />
+                          ))}
+                        </Stack>
+                      ) : null}
+                    </Stack>
+                  ) : null}
+                </Stack>
+              </Card>
+            )
+          })}
         </Stack>
       )}
     </Stack>

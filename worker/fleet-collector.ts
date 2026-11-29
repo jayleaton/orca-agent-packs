@@ -487,6 +487,63 @@ function looksLikeQuotaWarning(text: string | null | undefined): boolean {
   )
 }
 
+const MAX_BOT_HISTORY_ITEMS = 5
+
+const WORKER_STATE_PRIORITY: Record<FleetWorkerRow['state'], number> = {
+  running: 4,
+  'needs-you': 3,
+  waiting: 2,
+  failed: 1,
+  done: 0
+}
+
+export function dedupeWorkerRows(rows: readonly FleetWorkerRow[]): FleetWorkerRow[] {
+  const byKey = new Map<string, FleetWorkerRow>()
+  for (const row of rows) {
+    const identity = (row.workspaceId || row.worktreeName || row.id).trim().toLowerCase()
+    const key = `${identity}@${row.environment.trim().toLowerCase()}`
+    const existing = byKey.get(key)
+    if (!existing) {
+      byKey.set(key, { ...row })
+      continue
+    }
+    const nextCount = (existing.dispatchCount ?? 1) + (row.dispatchCount ?? 1)
+    const curPrio = WORKER_STATE_PRIORITY[existing.state]
+    const newPrio = WORKER_STATE_PRIORITY[row.state]
+    const curTs = existing.settledAt ?? existing.startedAt ?? 0
+    const newTs = row.settledAt ?? row.startedAt ?? 0
+    const curHasModel = Boolean(existing.model || existing.harness)
+    const newHasModel = Boolean(row.model || row.harness)
+    const preferNew =
+      newPrio > curPrio ||
+      (newPrio === curPrio && (newTs > curTs || (newTs === curTs && newHasModel && !curHasModel)))
+    const winner = preferNew ? row : existing
+    const fallback = preferNew ? existing : row
+    byKey.set(key, {
+      ...winner,
+      ...(winner.harness ? {} : fallback.harness ? { harness: fallback.harness } : {}),
+      ...(winner.model ? {} : fallback.model ? { model: fallback.model } : {}),
+      ...(winner.effort ? {} : fallback.effort ? { effort: fallback.effort } : {}),
+      ...(winner.actualSource ? {} : fallback.actualSource ? { actualSource: fallback.actualSource } : {}),
+      dispatchCount: nextCount
+    })
+  }
+  return [...byKey.values()]
+}
+
+function inferBotProjectName(
+  installed: InstalledOrcaBotSummary | undefined,
+  specialty: string | null | undefined
+): string | undefined {
+  if (installed?.syncedProject) return installed.syncedProject
+  if (installed?.linkedProject) return installed.linkedProject
+  if (specialty) {
+    const m = /Project Captain for\s+`([^`]+)`/i.exec(specialty)
+    if (m?.[1]?.trim()) return m[1].trim()
+  }
+  return undefined
+}
+
 function startOfLocalDayMs(nowMs: number): number {
   const d = new Date(nowMs)
   d.setHours(0, 0, 0, 0)
@@ -1095,10 +1152,7 @@ export async function collectFleetSnapshot(options: CollectFleetOptions): Promis
           ps: psEntry
         })
 
-        if (state === 'running') {
-          botActiveWorkers += 1
-          bumpHostRunning(hostDisplay)
-        } else if (state === 'done' && settledToday) {
+        if (state === 'done' && settledToday) {
           doneTodayIds.add(`dispatch:${link.ref}`)
         }
         const failReason = link.reason ?? show?.worker?.lastError ?? show?.dispatch?.lastFailure ?? undefined
@@ -1133,10 +1187,18 @@ export async function collectFleetSnapshot(options: CollectFleetOptions): Promis
         })
       }
 
+      const dedupedItemWorkers = dedupeWorkerRows(itemWorkers)
+      for (const w of dedupedItemWorkers) {
+        if (w.state === 'running') {
+          botActiveWorkers += 1
+          bumpHostRunning(w.host)
+        }
+      }
+
       const gate = askDetailsByNumber.get(item.number)
-      if (gate && !gate.threadWorkspaceId && itemWorkers[0]?.workspaceId) {
-        gate.threadWorkspaceId = itemWorkers[0].workspaceId
-        gate.threadTerminalId = itemWorkers[0].terminalId
+      if (gate && !gate.threadWorkspaceId && dedupedItemWorkers[0]?.workspaceId) {
+        gate.threadWorkspaceId = dedupedItemWorkers[0].workspaceId
+        gate.threadTerminalId = dedupedItemWorkers[0].terminalId
       }
 
       itemGroups.push({
@@ -1148,14 +1210,14 @@ export async function collectFleetSnapshot(options: CollectFleetOptions): Promis
         botName: bot.name,
         ...(item.wait?.text ? { waitNote: item.wait.text } : {}),
         ...(gate ? { gate } : {}),
-        workers: itemWorkers,
+        workers: dedupedItemWorkers,
         updatedAt: item.updatedAt,
         ...(item.closedAt ? { closedAt: item.closedAt } : {})
       })
     }
 
     // Include active/retained unlinked workers for this bot's home environment once per host.
-    const unlinkedWorkers: FleetWorkerRow[] = []
+    const unlinkedWorkersRaw: FleetWorkerRow[] = []
     if (!attachedUnlinkedEnvs.has(botEnv.toLowerCase())) {
       for (const { entry: w, sourceEnv, resolvedEnv } of workersWithSource) {
         if (sourceEnv.toLowerCase() !== botEnv.toLowerCase()) continue
@@ -1171,7 +1233,8 @@ export async function collectFleetSnapshot(options: CollectFleetOptions): Promis
         const envName = resolvedEnv
         const hostDisplay = envName === 'local' ? localHostName : envName
         const rawWsId = w.workspace ?? show?.worker?.worktreeId ?? undefined
-        const worktreeName = inferWorktreeNameFromTitle(null, rawWsId)
+        const worktreeName =
+          show?.worker?.startOptions?.name || inferWorktreeNameFromTitle(null, rawWsId)
         const wsPath = rawWsId?.includes('::')
           ? rawWsId.slice(rawWsId.indexOf('::') + 2)
           : undefined
@@ -1201,11 +1264,7 @@ export async function collectFleetSnapshot(options: CollectFleetOptions): Promis
           show,
           ps: psEntry
         })
-        if (state === 'running') {
-          botActiveWorkers += 1
-          bumpHostRunning(hostDisplay)
-        }
-        unlinkedWorkers.push({
+        unlinkedWorkersRaw.push({
           id: w.dispatchId,
           dispatchId: w.dispatchId,
           agentSlug,
@@ -1228,8 +1287,16 @@ export async function collectFleetSnapshot(options: CollectFleetOptions): Promis
           ...(actual.mismatchWarning ? { mismatchWarning: actual.mismatchWarning } : {})
         })
       }
-      if (unlinkedWorkers.length > 0) {
+      if (unlinkedWorkersRaw.length > 0) {
         attachedUnlinkedEnvs.add(botEnv.toLowerCase())
+      }
+    }
+
+    const unlinkedWorkers = dedupeWorkerRows(unlinkedWorkersRaw)
+    for (const w of unlinkedWorkers) {
+      if (w.state === 'running') {
+        botActiveWorkers += 1
+        bumpHostRunning(w.host)
       }
     }
 
@@ -1245,7 +1312,7 @@ export async function collectFleetSnapshot(options: CollectFleetOptions): Promis
       })
     }
 
-    // Sort items: needs_you -> in_progress -> waiting -> planned -> done
+    // Sort active items first; cap historical (done/canceled) items to the most recent 5 per bot.
     const order: Record<FleetItemGroup['status'], number> = {
       needs_you: 0,
       in_progress: 1,
@@ -1254,17 +1321,46 @@ export async function collectFleetSnapshot(options: CollectFleetOptions): Promis
       done: 4,
       canceled: 5
     }
-    itemGroups.sort((a, b) => order[a.status] - order[b.status] || b.updatedAt - a.updatedAt)
+    const activeItems = itemGroups
+      .filter((it) => it.status !== 'done' && it.status !== 'canceled')
+      .sort((a, b) => order[a.status] - order[b.status] || b.updatedAt - a.updatedAt)
+    const historyItems = itemGroups
+      .filter((it) => it.status === 'done' || it.status === 'canceled')
+      .sort((a, b) => (b.closedAt ?? b.updatedAt) - (a.closedAt ?? a.updatedAt))
+      .slice(0, MAX_BOT_HISTORY_ITEMS)
+    const combinedItems = [...activeItems, ...historyItems]
 
+    let botRunning = 0
+    let botNeedsYou = 0
+    let botWaiting = 0
+    let botFailed = 0
+    for (const item of activeItems) {
+      if (item.status === 'needs_you') botNeedsYou += 1
+      else if (item.status === 'waiting') botWaiting += 1
+      for (const w of item.workers) {
+        if (w.state === 'running') botRunning += 1
+        else if (w.state === 'failed') botFailed += 1
+        else if (w.state === 'needs-you' && item.status !== 'needs_you') botNeedsYou += 1
+        else if (w.state === 'waiting' && item.status !== 'waiting') botWaiting += 1
+      }
+    }
+
+    const projectName = inferBotProjectName(installed, bot.specialty)
     botGroups.push({
       botId: bot.id,
       botName: bot.name,
-      ...(installed?.syncedProject ? { projectName: installed.syncedProject } : {}),
+      ...(projectName ? { projectName } : {}),
       host: botHostDisplay,
       environment: botEnv,
       activeWorkers: botActiveWorkers,
       maxParallelWorkers: maxParallel,
-      items: itemGroups
+      counts: {
+        running: botRunning,
+        waiting: botWaiting,
+        needsYou: botNeedsYou,
+        failed: botFailed
+      },
+      items: combinedItems
     })
   }
 
@@ -1315,20 +1411,28 @@ export async function collectFleetSnapshot(options: CollectFleetOptions): Promis
     }
   }
 
-  // Aggregate top-level counts across all bots & hosts.
+  // Aggregate top-level counts across active (non-closed) bot work so historical closed items never stick Failed > 0.
   let running = 0
   let needsYou = 0
   let waiting = 0
   let failed = 0
   for (const bot of botGroups) {
-    for (const item of bot.items) {
-      if (item.status === 'needs_you') needsYou += 1
-      else if (item.status === 'waiting') waiting += 1
-      for (const w of item.workers) {
-        if (w.state === 'running') running += 1
-        else if (w.state === 'failed') failed += 1
-        else if (w.state === 'needs-you' && item.status !== 'needs_you') needsYou += 1
-        else if (w.state === 'waiting' && item.status !== 'waiting') waiting += 1
+    if (bot.counts) {
+      running += bot.counts.running
+      needsYou += bot.counts.needsYou
+      waiting += bot.counts.waiting
+      failed += bot.counts.failed
+    } else {
+      for (const item of bot.items) {
+        if (item.status === 'done' || item.status === 'canceled') continue
+        if (item.status === 'needs_you') needsYou += 1
+        else if (item.status === 'waiting') waiting += 1
+        for (const w of item.workers) {
+          if (w.state === 'running') running += 1
+          else if (w.state === 'failed') failed += 1
+          else if (w.state === 'needs-you' && item.status !== 'needs_you') needsYou += 1
+          else if (w.state === 'waiting' && item.status !== 'waiting') waiting += 1
+        }
       }
     }
   }
