@@ -21,6 +21,7 @@ export interface PendingBotIntent {
   skills?: string[]
   automations?: BotAutomationSpec[]
   soul?: string
+  notifyBot?: string
   existingBotIds?: string[]
   createdAt: number
 }
@@ -123,6 +124,7 @@ export function registerPendingBotIntent(
     ...(input.skills ? { skills: input.skills } : {}),
     ...(input.automations ? { automations: input.automations } : {}),
     ...(input.soul ? { soul: input.soul } : {}),
+    ...(input.notifyBot?.trim() ? { notifyBot: input.notifyBot.trim() } : {}),
     existingBotIds: input.existingBotIds ?? existingBots.map((b) => b.id),
     createdAt: input.createdAt ?? Date.now()
   }
@@ -326,6 +328,7 @@ if (cmd === 'register') {
   const harness = flags.harness ? String(flags.harness).trim() : undefined
   const model = flags.model ? String(flags.model).trim() : undefined
   const effort = flags.effort ? String(flags.effort).trim() : undefined
+  const notifyBot = flags['notify-bot'] ? String(flags['notify-bot']).trim() : undefined
 
   const intent = {
     id: crypto.randomUUID(),
@@ -337,6 +340,7 @@ if (cmd === 'register') {
     ...(harness ? { harness } : {}),
     ...(model ? { model } : {}),
     ...(effort ? { effort } : {}),
+    ...(notifyBot ? { notifyBot } : {}),
     existingBotIds: listInstalledBots().map((b) => b.id),
     createdAt: Date.now()
   }
