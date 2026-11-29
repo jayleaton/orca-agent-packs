@@ -84,6 +84,15 @@ export function matchAgentByLabel(
   return null
 }
 
+export function extractWorkspacePathFromId(workspaceId: string | null | undefined): string | null {
+  if (!workspaceId) return null
+  const sep = workspaceId.indexOf('::')
+  if (sep >= 0 && sep + 2 < workspaceId.length) {
+    return workspaceId.slice(sep + 2)
+  }
+  return null
+}
+
 export function matchAgentForWorkspace(
   ws: { name?: string | null; branch?: string | null; path?: string | null } | null | undefined,
   agents: readonly PackAgent[],
@@ -114,6 +123,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   const pendingPromptAgents: { harness: string; agent: PackAgent; expiresAt: number }[] = []
 
   let syncing = false
+  let inFlightSync: Promise<PacksSnapshot> | null = null
+  let syncQueued = false
+  let packUrlsText = ''
   let selectedAgentSlug: string | null = null
   let activeContext: {
     workspaceId?: string
@@ -171,6 +183,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       : null
 
     return {
+      packUrlsText,
       packs: [...packStatus.values()].sort((a, b) => a.slug.localeCompare(b.slug)),
       agents: agents.map(toAgentSummary),
       syncing,
@@ -230,13 +243,31 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   async function readConfiguredPackUrls(): Promise<string[]> {
     try {
       const raw = await orca.settings.get('packUrls')
+      packUrlsText = typeof raw === 'string' ? raw : ''
       return parsePackUrls(raw)
     } catch {
       return []
     }
   }
 
-  async function syncConfiguredPacks(): Promise<PacksSnapshot> {
+  function syncConfiguredPacks(): Promise<PacksSnapshot> {
+    if (inFlightSync) {
+      syncQueued = true
+      return inFlightSync.then(() => {
+        if (syncQueued) {
+          syncQueued = false
+          return syncConfiguredPacks()
+        }
+        return buildSnapshot()
+      })
+    }
+    inFlightSync = runSyncConfiguredPacks().finally(() => {
+      inFlightSync = null
+    })
+    return inFlightSync
+  }
+
+  async function runSyncConfiguredPacks(): Promise<PacksSnapshot> {
     const urls = await readConfiguredPackUrls()
     loadCachedPacksFromDisk(urls)
     if (urls.length === 0) {
@@ -439,7 +470,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   orca.hooks.on('agent.launch.before', async (event, next) => {
     pruneStaleState()
     const agents = listAgents()
-    if (agents.length === 0) return next(event)
+    if (agents.length === 0) {
+      orca.log(`agent.launch.before skipped (no agents loaded): agent=${event.agent} workspace=${event.workspaceId ?? 'none'}`)
+      return next(event)
+    }
 
     let matched: PackAgent | null = consumePendingLaunch(event.workspaceId, event.agent)
 
@@ -450,18 +484,29 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           id: event.workspaceId,
           name: activeContext.displayName,
           branch: activeContext.branch,
-          path: '',
+          path: extractWorkspacePathFromId(event.workspaceId) ?? '',
           hostId: null
         }
       }
-      if (!ws) {
+      if (ws) {
+        matched = matchAgentForWorkspace(ws, agents, event.agent)
+      }
+      // Fast synchronous fallback: Orca worktree IDs embed "<repoId>::<worktreePath>".
+      if (!matched) {
+        const idPath = extractWorkspacePathFromId(event.workspaceId)
+        if (idPath) {
+          matched = matchAgentByLabel(basename(idPath), agents, event.agent)
+        }
+      }
+      if (!matched && !ws) {
         await refreshWorkspaces(450)
         ws = workspacesById.get(event.workspaceId)
+        matched = matchAgentForWorkspace(ws, agents, event.agent)
       }
-      matched = matchAgentForWorkspace(ws, agents, event.agent)
     }
 
     if (!matched) {
+      orca.log(`agent.launch.before unmatched: agent=${event.agent} workspace=${event.workspaceId ?? 'none'}`)
       return next(event)
     }
 
@@ -588,6 +633,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   // Panel RPC bridge.
   orca.panels.handle('packs.state', () => buildSnapshot())
   orca.panels.handle('packs.sync', () => syncConfiguredPacks())
+  orca.panels.handle('packs.setPackUrls', async ({ packUrls }) => {
+    const nextValue = typeof packUrls === 'string' ? packUrls : ''
+    await orca.settings.set('packUrls', nextValue)
+    packUrlsText = nextValue
+    return syncConfiguredPacks()
+  })
   orca.panels.handle('packs.select', async ({ slug }) => {
     selectedAgentSlug = slug ? slugify(slug) : null
     await orca.storage.set('selectedAgentSlug', selectedAgentSlug)

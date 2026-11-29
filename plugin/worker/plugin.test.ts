@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as main from './main'
-import { matchAgentByLabel } from './main'
+import { extractWorkspacePathFromId, matchAgentByLabel } from './main'
 import { loadPackFromDir, parseAgentMarkdown } from './pack-parser'
 import { packSlugFromUrl, parsePackUrls } from './pack-sync'
 import { buildPackLaunchCommand } from './shell-builder'
@@ -140,6 +140,11 @@ test('matches longest agent slug prefix and checks harness compatibility', () =>
   assert.equal(matchAgentByLabel('spark-local-bench', agents, 'opencode')?.slug, 'spark-local')
   assert.equal(matchAgentByLabel('feat/cody-auth', agents, 'antigravity')?.slug, 'cody')
   assert.equal(matchAgentByLabel('cody-auth', agents, 'claude'), null)
+  assert.equal(
+    extractWorkspacePathFromId('repo-1::/Users/me/orca/workspaces/proj/cody-e2e'),
+    '/Users/me/orca/workspaces/proj/cody-e2e'
+  )
+  assert.equal(extractWorkspacePathFromId('plain-id'), null)
 })
 
 test('worker hooks rewrite command on workspace prefix match and prepend instructions only on first prompt', async () => {
@@ -210,6 +215,18 @@ test('worker hooks rewrite command on workspace prefix match and prepend instruc
     })
     assert.equal(secondPrompt.kind, 'continue')
     assert.equal(secondPrompt.event.prompt, 'Now open a PR.')
+
+    // Also matches brand-new worktree IDs synchronously via "<repoId>::<path>" without prior create hooks.
+    const idLaunchRes = await worker.hooks.fire('agent.launch.before', {
+      agent: 'antigravity',
+      workspaceId: 'repo-1::/Users/me/orca/workspaces/proj/cody-fresh',
+      workspaceKind: 'worktree',
+      terminalId: 'term-2',
+      command: 'agy --dangerously-skip-permissions',
+      env: {}
+    })
+    assert.equal(idLaunchRes.kind, 'continue')
+    assert.equal(idLaunchRes.event.env.AGENT_PACK_AGENT, 'cody')
 
     assert.deepEqual(worker.refusals, [])
     await worker.deactivate()

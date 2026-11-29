@@ -4,6 +4,7 @@ export default defineCheck({
   empty: {
     requests: {
       'packs.state': {
+        packUrlsText: '',
         packs: [],
         agents: [],
         syncing: false,
@@ -15,6 +16,7 @@ export default defineCheck({
   loaded: {
     requests: {
       'packs.state': {
+        packUrlsText: 'https://github.com/jayleaton/agent-pack.git',
         packs: [
           {
             slug: 'jayleaton-agent-pack',

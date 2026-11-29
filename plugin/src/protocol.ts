@@ -38,6 +38,7 @@ export interface PackSummary {
 }
 
 export interface PacksSnapshot {
+  packUrlsText: string
   packs: PackSummary[]
   agents: PackAgentSummary[]
   syncing: boolean
@@ -58,6 +59,10 @@ declare module 'orca' {
     }
     'packs.sync': {
       input?: Record<string, never>
+      output: PacksSnapshot
+    }
+    'packs.setPackUrls': {
+      input: { packUrls: string }
       output: PacksSnapshot
     }
     'packs.select': {

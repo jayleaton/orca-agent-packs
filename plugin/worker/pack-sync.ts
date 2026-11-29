@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { existsSync, mkdirSync } from 'node:fs'
+import { existsSync, mkdirSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -74,6 +74,9 @@ export async function syncPackGitRepo(
   if (existsSync(join(dir, '.git'))) {
     await execFileAsync('git', ['-C', dir, 'pull', '--ff-only', '-q'], { timeout })
   } else {
+    if (existsSync(dir)) {
+      rmSync(dir, { recursive: true, force: true })
+    }
     await execFileAsync('git', ['clone', '--depth', '1', '-q', url, dir], { timeout })
   }
   return { slug, url, dir }

@@ -10,12 +10,14 @@ An Orca plugin that lets you define portable named agents (harness, model, effor
 ## Quick Start
 
 1. Install Orca (`>=1.4.248`), enable **Plugins** (`orca plugin system on`), and enable **Orchestration** (Settings → Experimental → Orchestration) with **Terminal** mode (Settings → Chat UI → Terminal).
-2. Load the plugin from a clone of this repo:
+2. Clone this repo and install the plugin (macOS, Linux, or Windows):
    ```sh
-   orca plugin dev load plugin/
+   git clone https://github.com/jayleaton/orca-agent-packs.git ~/.orca-plugins/orca-agent-packs
+   orca plugin install ~/.orca-plugins/orca-agent-packs/plugin
    # Re-run with the printed --approve <fingerprint> flag to grant capabilities
    ```
-3. In **Settings → Plugins → Agent Packs**, add one or more pack Git URLs (one per line), e.g.:
+   *(Or use `orca plugin dev load plugin/` from a working clone for live reloads. See [plugin/README.md](plugin/README.md) for Windows PowerShell and headless setup steps.)*
+3. Configure **Pack Git URLs** (in the **Agent Packs** sidebar panel or **Settings → Plugins → Agent Packs**), one per line:
    ```text
    https://github.com/jayleaton/agent-pack.git
    ```

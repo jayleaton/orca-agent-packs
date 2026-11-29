@@ -25,6 +25,7 @@ import {
 import type { PackAgentSummary, PacksSnapshot } from './protocol'
 
 const EMPTY_SNAPSHOT: PacksSnapshot = {
+  packUrlsText: '',
   packs: [],
   agents: [],
   syncing: false,
@@ -34,15 +35,18 @@ const EMPTY_SNAPSHOT: PacksSnapshot = {
 
 const snapshot = atom<PacksSnapshot>('packs-snapshot', EMPTY_SNAPSHOT)
 const loading = atom(true)
+const packUrlsDraft = atom('pack-urls-draft', '')
 const filterText = atom('filter', '')
 const launchPrompt = atom('launch-prompt', '')
 const busySlug = atom<string | null>(null)
+const savingUrls = atom(false)
 const notice = atom<{ tone: 'success' | 'danger' | 'neutral'; text: string } | null>(null)
 
 async function loadState(): Promise<void> {
   try {
     const next = await plugin.request('packs.state')
     set(snapshot, next)
+    set(packUrlsDraft, next.packUrlsText)
     set(notice, null)
   } catch (error) {
     set(notice, {
@@ -51,6 +55,27 @@ async function loadState(): Promise<void> {
     })
   } finally {
     set(loading, false)
+  }
+}
+
+async function savePackUrls(): Promise<void> {
+  set(savingUrls, true)
+  set(notice, null)
+  try {
+    const next = await plugin.request('packs.setPackUrls', { packUrls: read(packUrlsDraft) })
+    set(snapshot, next)
+    set(packUrlsDraft, next.packUrlsText)
+    set(notice, {
+      tone: 'success',
+      text: `Saved & synced ${next.packs.length} pack(s), ${next.agents.length} agent(s).`
+    })
+  } catch (error) {
+    set(notice, {
+      tone: 'danger',
+      text: error instanceof Error ? error.message : String(error)
+    })
+  } finally {
+    set(savingUrls, false)
   }
 }
 
@@ -269,15 +294,30 @@ export default function Panel() {
           </Text>
         </Row>
       ) : data.packs.length === 0 ? (
-        <EmptyState
-          title="No packs configured"
-          description="Add one or more pack Git URLs in Settings → Plugins → Agent Packs, then click Sync."
-          icon="package"
-        >
-          <Button variant="outline" icon="refresh" onPress={() => void syncPacks()}>
-            Check settings
-          </Button>
-        </EmptyState>
+        <Stack gap="sm">
+          <EmptyState
+            title="No packs configured"
+            description="Add one or more pack Git URLs below (or in Settings → Plugins → Agent Packs)."
+            icon="package"
+          />
+          <Textarea
+            label="Pack Git URLs"
+            placeholder="https://github.com/jayleaton/agent-pack.git"
+            rows={3}
+            value={read(packUrlsDraft)}
+            onChange={(value) => set(packUrlsDraft, value)}
+          />
+          <Row gap="xs">
+            <Button
+              variant="solid"
+              icon="check"
+              disabled={read(savingUrls)}
+              onPress={() => void savePackUrls()}
+            >
+              {read(savingUrls) ? 'Saving & syncing…' : 'Save & sync packs'}
+            </Button>
+          </Row>
+        </Stack>
       ) : (
         <Stack gap="md">
           <Collapsible title={`Packs (${data.packs.length})`} defaultOpen={data.packs.some((p) => p.status === 'error')}>

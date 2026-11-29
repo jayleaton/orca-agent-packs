@@ -76,20 +76,45 @@ Agent instructions body prepended to the first prompt of the session.
 
 ## Settings
 
-Under **Settings → Plugins → Agent Packs**:
-- **Pack Git URLs (`packUrls`)**: One Git URL per line (HTTPS, SSH, or `owner/repo` shorthand).
-- **Default pack agent (`defaultAgent`)**: Optional fallback slug for the **Launch agent from pack…** palette command.
+Configure pack URLs in **any** of three ways:
+- **Agent Packs sidebar panel**: paste pack Git URLs (one per line) and click **Save & sync packs**.
+- **Settings → Plugins → Agent Packs**:
+  - **Pack Git URLs (`packUrls`)**: One Git URL per line (HTTPS, SSH, or `owner/repo` shorthand).
+  - **Default pack agent (`defaultAgent`)**: Optional fallback slug for the **Launch agent from pack…** palette command.
+- **Headless / file**: write `{"packUrls": "https://github.com/jayleaton/agent-pack.git"}` to `<Orca userData>/plugins-data/<pluginKey>/settings.json` (`~/Library/Application Support/Orca/plugins-data/<pluginKey>/settings.json` on macOS, `%APPDATA%\orca\plugins-data\<pluginKey>\settings.json` on Windows) and restart/reload the plugin.
 
-## Install & Develop
+## Install on Another Machine (macOS, Linux, Windows)
+
+1. Prerequisites on the target Orca host:
+   - Orca `>=1.4.248` running with **Plugins** enabled (`orca plugin system on`), **Orchestration** enabled, and **Settings → Chat UI** set to **Terminal** (required for `agent.launch.before` and `agent.prompt.before` on `worker-start`).
+   - Git signed in for HTTPS access to private repos (e.g. `gh auth setup-git` or Git Credential Manager).
+   - On Windows: Git for Windows installed (`C:\Program Files\Git\bin\sh.exe` or `sh` on `PATH`).
+2. Clone this repo and install the `plugin/` folder:
+   ```sh
+   # macOS / Linux
+   git clone https://github.com/jayleaton/orca-agent-packs.git ~/.orca-plugins/orca-agent-packs
+   orca plugin system on
+   orca plugin install ~/.orca-plugins/orca-agent-packs/plugin
+   # Re-run the printed command with --approve <fingerprint>
+   ```
+   ```powershell
+   # Windows (PowerShell)
+   git clone https://github.com/jayleaton/orca-agent-packs.git "$env:USERPROFILE\.orca-plugins\orca-agent-packs"
+   orca plugin system on
+   orca plugin install "$env:USERPROFILE\.orca-plugins\orca-agent-packs\plugin"
+   # Re-run the printed command with --approve <fingerprint>
+   ```
+   *(For live development reloads instead of a static install, use `orca plugin dev load <path>/plugin`.)*
+3. Configure `packUrls` to `https://github.com/jayleaton/agent-pack.git` (via the **Agent Packs** panel, Settings, or `settings.json`) and verify:
+   ```sh
+   orca plugin list --json
+   orca plugin logs local.agent-packs
+   ```
+
+## Validate & Test
 
 ```sh
-# Validate, check, and test
 orca plugin validate plugin/
 orca plugin check plugin/
 orca plugin test plugin/
-
-# Load as a development plugin in Orca
-orca plugin system on
-orca plugin dev load plugin/
-# Follow the printed --approve <fingerprint> command on first load
 ```
