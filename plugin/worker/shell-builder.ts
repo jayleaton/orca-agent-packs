@@ -41,7 +41,14 @@ export function tokenizeCommand(command: string): string[] {
       continue
     }
     if (ch === '\\' && quote !== "'") {
-      escaped = true
+      // Preserve Windows drive/UNC backslashes (e.g. C:\Users\...\agy.exe) while still allowing
+      // POSIX escapes for whitespace/quotes.
+      const nextCh = command[i + 1]
+      if (nextCh && /[\s"'\\$`]/.test(nextCh)) {
+        escaped = true
+        continue
+      }
+      current += ch
       continue
     }
     if (quote) {
@@ -377,6 +384,14 @@ export function buildPackLaunchCommand(args: {
   )
 
   // 4. Launch harness with model & effort flags (falling back if primary binary is unavailable).
+  // Put the plugin's agy shim directory first on PATH so Antigravity routes through CLI-Proxy
+  // in Terminal mode as well as Chat UI mode.
+  if (
+    launchedHarness === 'antigravity' ||
+    agent.fallbacks.some((fb) => fb.harness === 'antigravity')
+  ) {
+    lines.push('if [ -d "$HOME/.orca-packs/bin" ]; then export PATH="$HOME/.orca-packs/bin:$PATH"; fi')
+  }
   const primaryBin = tokenizeCommand(originalCommand)[0] || HARNESS_BINARIES[launchedHarness] || launchedHarness
   const primaryExec =
     primary.envPrefix.length > 0
