@@ -290,8 +290,21 @@ function buildHarnessInvocation(
   return { envPrefix, commandLine, mcpFile }
 }
 
-export function psSingleQuote(value: string): string {
-  return `'${value.replace(/'/g, "''")}'`
+const GIT_SH = 'C:\\Program Files\\Git\\bin\\sh.exe'
+
+/**
+ * Windows PowerShell 5.1 strips embedded double quotes from native-command arguments,
+ * so the POSIX script travels base64-encoded and runs from a temp file instead of `sh -c`.
+ */
+export function wrapForWindowsPowerShell(posixCommand: string): string {
+  const script = `rm -f "$0" 2>/dev/null; ${posixCommand}\n`
+  const b64 = Buffer.from(script, 'utf8').toString('base64')
+  return (
+    `$_op_sh = $(if (Test-Path '${GIT_SH}') { '${GIT_SH}' } else { 'sh' }); ` +
+    `$_op_f = Join-Path $env:TEMP ('orca-pack-' + [guid]::NewGuid().ToString('N') + '.sh'); ` +
+    `[IO.File]::WriteAllText($_op_f, [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64}'))); ` +
+    `& $_op_sh $_op_f`
+  )
 }
 
 export function buildPackLaunchCommand(args: {
@@ -388,11 +401,5 @@ export function buildPackLaunchCommand(args: {
   }
 
   const posixCommand = lines.join('; ')
-  if (!windowsPowerShell) {
-    return posixCommand
-  }
-  return (
-    `& (if (Test-Path 'C:\\Program Files\\Git\\bin\\sh.exe') { 'C:\\Program Files\\Git\\bin\\sh.exe' } else { 'sh' }) ` +
-    `-c ${psSingleQuote(posixCommand)}`
-  )
+  return windowsPowerShell ? wrapForWindowsPowerShell(posixCommand) : posixCommand
 }
