@@ -285,9 +285,11 @@ interface RawWorkerShowResponse {
     }
     worker?: {
       state?: string | null
+      stage?: string | null
       lastError?: string | null
       worktreeId?: string | null
       startOptions?: {
+        name?: string | null
         agent?: string | null
         launch?: {
           requested?: { agent?: string | null; model?: string | null; effort?: string | null } | null
@@ -301,6 +303,43 @@ interface RawWorkerShowResponse {
       stage?: { activity?: string | null; dispatch?: string | null; worker?: string | null } | null
       attention?: { categories?: string[] } | null
     } | null
+    server?: {
+      name?: string | null
+    } | null
+  }
+}
+
+function hasRichWorkerShowDetails(res: RawWorkerShowResponse['result'] | null | undefined): boolean {
+  if (!res) return false
+  const eff = res.worker?.startOptions?.launch?.effective
+  const req = res.worker?.startOptions?.launch?.requested
+  const prov = res.projection?.provider
+  return Boolean(
+    eff?.agent ||
+      eff?.model ||
+      req?.agent ||
+      req?.model ||
+      res.worker?.startOptions?.agent ||
+      prov?.id ||
+      prov?.model
+  )
+}
+
+function mergeWorkerShowResults(
+  base: NonNullable<RawWorkerShowResponse['result']>,
+  extra: NonNullable<RawWorkerShowResponse['result']>
+): NonNullable<RawWorkerShowResponse['result']> {
+  return {
+    ...base,
+    dispatch: { ...(base.dispatch ?? {}), ...(extra.dispatch ?? {}) },
+    worker: {
+      ...(base.worker ?? {}),
+      ...(extra.worker ?? {}),
+      worktreeId: extra.worker?.worktreeId || base.worker?.worktreeId || null,
+      startOptions: extra.worker?.startOptions ?? base.worker?.startOptions ?? null
+    },
+    projection: extra.projection ?? base.projection ?? null,
+    server: base.server ?? extra.server ?? null
   }
 }
 
@@ -362,7 +401,7 @@ function resolveActualLaunchInfo(params: {
   harness?: string
   model?: string
   effort?: string
-  actualSource: 'session-jsonl' | 'launch-effective' | 'workspace-config' | 'configured'
+  actualSource?: 'session-jsonl' | 'launch-effective' | 'workspace-config' | 'configured'
   observedSource?: string
   configuredHarness?: string
   configuredModel?: string
@@ -371,13 +410,14 @@ function resolveActualLaunchInfo(params: {
 } {
   const { packAgent, rec, show, ps } = params
   const eff = show?.worker?.startOptions?.launch?.effective
+  const req = show?.worker?.startOptions?.launch?.requested
   const prov = show?.projection?.provider
   const startAgent = show?.worker?.startOptions?.agent ?? undefined
   const psAgentType = ps?.agents?.[0]?.agentType ?? undefined
 
-  const launchHarness = eff?.agent || prov?.id || startAgent || psAgentType || undefined
-  const launchModel = eff?.model || prov?.model || undefined
-  const launchEffort = eff?.effort || undefined
+  const launchHarness = eff?.agent || prov?.id || req?.agent || startAgent || psAgentType || undefined
+  const launchModel = eff?.model || prov?.model || req?.model || undefined
+  const launchEffort = eff?.effort || req?.effort || undefined
 
   const hasSessionJsonl = Boolean(rec?.observedSource?.startsWith('claude-jsonl:') && (rec.observedModel || rec.observedEffort))
   const hasLaunchEffective = Boolean(launchHarness || launchModel || launchEffort)
@@ -386,7 +426,7 @@ function resolveActualLaunchInfo(params: {
   let harness: string | undefined
   let model: string | undefined
   let effort: string | undefined
-  let actualSource: 'session-jsonl' | 'launch-effective' | 'workspace-config' | 'configured'
+  let actualSource: 'session-jsonl' | 'launch-effective' | 'workspace-config' | 'configured' | undefined
 
   if (hasSessionJsonl) {
     harness = launchHarness ?? rec?.harness ?? packAgent?.harness
@@ -407,11 +447,13 @@ function resolveActualLaunchInfo(params: {
     harness = psAgentType ?? rec?.harness ?? packAgent?.harness
     model = rec?.requestedModel ?? packAgent?.model
     effort = rec?.requestedEffort ?? packAgent?.effort
-    actualSource = 'configured'
+    if (harness || model) {
+      actualSource = 'configured'
+    }
   }
 
   let mismatchWarning: string | undefined
-  if (packAgent && actualSource !== 'configured') {
+  if (packAgent && actualSource && actualSource !== 'configured') {
     const harnessMismatch = Boolean(
       harness && packAgent.harness && harness.toLowerCase() !== packAgent.harness.toLowerCase()
     )
@@ -429,7 +471,7 @@ function resolveActualLaunchInfo(params: {
     ...(harness ? { harness } : {}),
     ...(model ? { model } : {}),
     ...(effort ? { effort } : {}),
-    actualSource,
+    ...(actualSource ? { actualSource } : {}),
     ...(rec?.observedSource ? { observedSource: rec.observedSource } : {}),
     ...(packAgent?.harness ? { configuredHarness: packAgent.harness } : {}),
     ...(packAgent?.model ? { configuredModel: packAgent.model } : {}),
@@ -934,14 +976,29 @@ export async function collectFleetSnapshot(options: CollectFleetOptions): Promis
         const parsed = parseJsonSafe<RawWorkerShowResponse>(out)
         return parsed?.ok !== false && parsed?.result ? parsed.result : null
       }
-      const primaryRes = await tryShow(target.primaryEnv)
-      if (primaryRes) {
-        workerShowByDispatch.set(dispatchId, primaryRes)
-      } else if (target.fallbackEnv) {
+      let best = await tryShow(target.primaryEnv)
+      const triedEnvs = new Set<string>([target.primaryEnv.toLowerCase()])
+      if (!hasRichWorkerShowDetails(best) && target.fallbackEnv && !triedEnvs.has(target.fallbackEnv.toLowerCase())) {
+        triedEnvs.add(target.fallbackEnv.toLowerCase())
         const fallbackRes = await tryShow(target.fallbackEnv)
         if (fallbackRes) {
-          workerShowByDispatch.set(dispatchId, fallbackRes)
+          best = best ? mergeWorkerShowResults(best, fallbackRes) : fallbackRes
         }
+      }
+      if (!hasRichWorkerShowDetails(best) && best?.server?.name) {
+        const serverEnv = resolveWorkerEnv(best.server.name, 'local', localHostName, envList)
+        const isKnownEnv =
+          serverEnv === 'local' ||
+          envList.some((e) => e.name.toLowerCase() === serverEnv.toLowerCase())
+        if (isKnownEnv && !triedEnvs.has(serverEnv.toLowerCase())) {
+          const serverRes = await tryShow(serverEnv)
+          if (serverRes) {
+            best = mergeWorkerShowResults(best, serverRes)
+          }
+        }
+      }
+      if (best) {
+        workerShowByDispatch.set(dispatchId, best)
       }
     })
   )
@@ -991,7 +1048,9 @@ export async function collectFleetSnapshot(options: CollectFleetOptions): Promis
           : (indexedW?.resolvedEnv ?? botEnv)
         const hostDisplay = envName === 'local' ? localHostName : envName
         const showWorktreeId = show?.worker?.worktreeId ?? undefined
-        const worktreeName = inferWorktreeNameFromTitle(link.title, liveW?.workspace ?? showWorktreeId)
+        const showWorktreeName = show?.worker?.startOptions?.name ?? undefined
+        const worktreeName =
+          showWorktreeName || inferWorktreeNameFromTitle(link.title, liveW?.workspace ?? showWorktreeId)
         const rawWsId = liveW?.workspace ?? showWorktreeId
         const wsPath = rawWsId?.includes('::')
           ? rawWsId.slice(rawWsId.indexOf('::') + 2)
@@ -1065,7 +1124,7 @@ export async function collectFleetSnapshot(options: CollectFleetOptions): Promis
           ...(actual.model ? { model: actual.model } : {}),
           ...(actual.effort ? { effort: actual.effort } : {}),
           ...(actual.observedSource ? { observedSource: actual.observedSource } : {}),
-          actualSource: actual.actualSource,
+          ...(actual.actualSource ? { actualSource: actual.actualSource } : {}),
           ...(actual.configuredHarness ? { configuredHarness: actual.configuredHarness } : {}),
           ...(actual.configuredModel ? { configuredModel: actual.configuredModel } : {}),
           ...(actual.configuredEffort ? { configuredEffort: actual.configuredEffort } : {}),
@@ -1162,7 +1221,7 @@ export async function collectFleetSnapshot(options: CollectFleetOptions): Promis
           ...(actual.model ? { model: actual.model } : {}),
           ...(actual.effort ? { effort: actual.effort } : {}),
           ...(actual.observedSource ? { observedSource: actual.observedSource } : {}),
-          actualSource: actual.actualSource,
+          ...(actual.actualSource ? { actualSource: actual.actualSource } : {}),
           ...(actual.configuredHarness ? { configuredHarness: actual.configuredHarness } : {}),
           ...(actual.configuredModel ? { configuredModel: actual.configuredModel } : {}),
           ...(actual.configuredEffort ? { configuredEffort: actual.configuredEffort } : {}),
