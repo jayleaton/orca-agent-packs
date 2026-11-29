@@ -5,10 +5,17 @@ import { promisify } from 'node:util'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type {
   PackAgentSummary,
+  PackBotSummary,
   PackSummary,
   PacksSnapshot
 } from '../src/protocol'
-import { slugify, type LoadedPack, type PackAgent } from './pack-parser'
+import {
+  findMatchingInstalledBot,
+  listInstalledOrcaBots,
+  suggestedProjectBotName,
+  syncPackBotToHome
+} from './bot-sync'
+import { slugify, type LoadedPack, type PackAgent, type PackBot } from './pack-parser'
 import {
   localPackDir,
   normalizePackGitUrl,
@@ -19,7 +26,9 @@ import {
 import {
   loadPackWithOverrides,
   removeLocalAgentOverride,
-  saveAgentToPack
+  removeLocalBotOverride,
+  saveAgentToPack,
+  saveBotToPack
 } from './pack-writer'
 import { buildPackLaunchCommand } from './shell-builder'
 import { provisionWorkspaceForAgent, type ProvisionResult } from './workspace-provisioner'
@@ -126,7 +135,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   const packsBySlug = new Map<string, LoadedPack>()
   const packStatus = new Map<string, PackSummary>()
   const agentsBySlug = new Map<string, PackAgent>()
+  const botsBySlug = new Map<string, PackBot>()
   const workspacesById = new Map<string, WorkspaceRecord>()
+  const projectNamesById = new Map<string, string>()
   const pendingCreates: PendingCreate[] = []
   const pendingLaunches: PendingLaunch[] = []
   const terminalBindings = new Map<string, TerminalAgentBinding>()
@@ -146,10 +157,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   function rebuildAgentIndex(): void {
     agentsBySlug.clear()
+    botsBySlug.clear()
     for (const pack of packsBySlug.values()) {
       for (const agent of pack.agents) {
         if (!agentsBySlug.has(agent.slug)) {
           agentsBySlug.set(agent.slug, agent)
+        }
+      }
+      for (const bot of pack.bots) {
+        if (!botsBySlug.has(bot.slug)) {
+          botsBySlug.set(bot.slug, bot)
         }
       }
     }
@@ -157,6 +174,45 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   function listAgents(): PackAgent[] {
     return [...agentsBySlug.values()].sort((a, b) => a.slug.localeCompare(b.slug))
+  }
+
+  function listBots(): PackBot[] {
+    return [...botsBySlug.values()].sort((a, b) => a.slug.localeCompare(b.slug))
+  }
+
+  function toBotSummary(bot: PackBot): PackBotSummary {
+    const preview = bot.soul.replace(/\s+/g, ' ').trim()
+    return {
+      slug: bot.slug,
+      name: bot.name,
+      description: bot.description,
+      harness: bot.harness,
+      ...(bot.model ? { model: bot.model } : {}),
+      ...(bot.effort ? { effort: bot.effort } : {}),
+      skills: bot.skills,
+      automations: bot.automations,
+      packSlug: bot.packSlug,
+      packUrl: bot.packUrl,
+      soul: bot.soul,
+      soulPreview: preview.length > 180 ? `${preview.slice(0, 177)}...` : preview,
+      hasLocalChanges: Boolean(bot.hasLocalChanges)
+    }
+  }
+
+  function resolveActiveProjectName(workspaceId?: string): string | undefined {
+    if (!workspaceId) return undefined
+    const sep = workspaceId.indexOf('::')
+    if (sep > 0) {
+      const repoId = workspaceId.slice(0, sep)
+      const known = projectNamesById.get(repoId)
+      if (known) return known
+      const wsPath = workspaceId.slice(sep + 2)
+      const base = basename(wsPath)
+      if (base) return base
+    }
+    const ws = workspacesById.get(workspaceId)
+    if (ws?.path) return basename(ws.path)
+    return undefined
   }
 
   function toAgentSummary(agent: PackAgent): PackAgentSummary {
@@ -182,11 +238,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   function buildSnapshot(): PacksSnapshot {
     const agents = listAgents()
+    const bots = listBots()
+    const installedBots = listInstalledOrcaBots()
     const activeWs = activeContext?.workspaceId
       ? {
           id: activeContext.workspaceId,
           name: activeContext.displayName || activeContext.branch || activeContext.workspaceId,
           branch: activeContext.branch || '',
+          ...(resolveActiveProjectName(activeContext.workspaceId)
+            ? { projectName: resolveActiveProjectName(activeContext.workspaceId) }
+            : {}),
           matchedAgentSlug:
             matchAgentForWorkspace(
               { name: activeContext.displayName, branch: activeContext.branch },
@@ -199,6 +260,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       packUrlsText,
       packs: [...packStatus.values()].sort((a, b) => a.slug.localeCompare(b.slug)),
       agents: agents.map(toAgentSummary),
+      bots: bots.map(toBotSummary),
+      installedBots,
       syncing,
       selectedAgentSlug,
       activeWorkspace: activeWs
@@ -233,6 +296,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           ...(existing?.error ? { error: existing.error } : {}),
           ...(existing?.lastSyncedAt ? { lastSyncedAt: existing.lastSyncedAt } : {}),
           agentCount: loaded.agents.length,
+          botCount: loaded.bots.length,
           skillCount: loaded.skills.length,
           skills: loaded.skills,
           hasLocalChanges: Boolean(loaded.hasLocalChanges)
@@ -243,6 +307,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           url,
           status: 'syncing',
           agentCount: 0,
+          botCount: 0,
           skillCount: 0,
           skills: [],
           hasLocalChanges: false
@@ -305,6 +370,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         status: 'syncing',
         ...(prev?.lastSyncedAt ? { lastSyncedAt: prev.lastSyncedAt } : {}),
         agentCount: prev?.agentCount ?? 0,
+        botCount: prev?.botCount ?? 0,
         skillCount: prev?.skillCount ?? 0,
         skills: prev?.skills ?? [],
         hasLocalChanges: prev?.hasLocalChanges ?? false
@@ -326,11 +392,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             status: 'ready',
             lastSyncedAt: Date.now(),
             agentCount: loaded.agents.length,
+            botCount: loaded.bots.length,
             skillCount: loaded.skills.length,
             skills: loaded.skills,
             hasLocalChanges: Boolean(loaded.hasLocalChanges)
           })
-          orca.log(`Synced pack ${slug}: ${loaded.agents.length} agents, ${loaded.skills.length} skills`)
+          orca.log(`Synced pack ${slug}: ${loaded.agents.length} agents, ${loaded.bots.length} bots, ${loaded.skills.length} skills`)
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error)
           const dir = localPackDir(slug)
@@ -344,6 +411,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             status: 'error',
             error: message,
             agentCount: fallbackPack?.agents.length ?? 0,
+            botCount: fallbackPack?.bots.length ?? 0,
             skillCount: fallbackPack?.skills.length ?? 0,
             skills: fallbackPack?.skills ?? [],
             hasLocalChanges: Boolean(fallbackPack?.hasLocalChanges)
@@ -374,6 +442,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           path: ws.path,
           hostId: ws.hostId
         })
+      }
+      if (orca.host.has('project.list')) {
+        const projRes = await orca.host.call('project.list', {}, { signal: controller.signal })
+        projectNamesById.clear()
+        for (const p of projRes.projects) {
+          projectNamesById.set(p.id, p.name)
+        }
       }
     } catch {
       // Non-fatal; workspace events and create hooks also keep the cache fresh.
@@ -827,6 +902,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       ...(prev?.error ? { error: prev.error } : {}),
       lastSyncedAt: Date.now(),
       agentCount: reloaded.agents.length,
+      botCount: reloaded.bots.length,
       skillCount: reloaded.skills.length,
       skills: reloaded.skills,
       hasLocalChanges: Boolean(reloaded.hasLocalChanges)
@@ -846,6 +922,145 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     publishSnapshot()
     return buildSnapshot()
   })
+  orca.panels.handle('packs.saveBot', async (req) => {
+    const pack = packsBySlug.get(req.packSlug)
+    const status = packStatus.get(req.packSlug)
+    if (!pack && !status) {
+      throw new Error(`Unknown pack: ${req.packSlug}`)
+    }
+    const packDir = pack?.dir ?? localPackDir(req.packSlug)
+    const packUrl = pack?.url ?? status?.url ?? ''
+    const saved = await saveBotToPack({
+      packDir,
+      packSlug: req.packSlug,
+      packUrl,
+      originalSlug: req.originalSlug,
+      input: {
+        slug: req.slug,
+        name: req.name,
+        description: req.description,
+        harness: req.harness,
+        model: req.model,
+        effort: req.effort,
+        skills: req.skills,
+        automations: req.automations,
+        soul: req.soul
+      }
+    })
+    const reloaded = loadPackWithOverrides(packDir, req.packSlug, packUrl)
+    packsBySlug.set(req.packSlug, reloaded)
+    const prev = packStatus.get(req.packSlug)
+    packStatus.set(req.packSlug, {
+      slug: req.packSlug,
+      url: packUrl,
+      status: prev?.status === 'error' ? 'error' : 'ready',
+      ...(prev?.error ? { error: prev.error } : {}),
+      lastSyncedAt: Date.now(),
+      agentCount: reloaded.agents.length,
+      botCount: reloaded.bots.length,
+      skillCount: reloaded.skills.length,
+      skills: reloaded.skills,
+      hasLocalChanges: Boolean(reloaded.hasLocalChanges)
+    })
+    rebuildAgentIndex()
+    publishSnapshot()
+    orca.log(saved.message)
+    return {
+      snapshot: buildSnapshot(),
+      ...saved
+    }
+  })
+  orca.panels.handle('packs.resetBotOverride', async ({ packSlug, slug }) => {
+    removeLocalBotOverride(packSlug, slugify(slug))
+    const urls = await readConfiguredPackUrls()
+    loadCachedPacksFromDisk(urls)
+    publishSnapshot()
+    return buildSnapshot()
+  })
+
+  async function resolveProjectContext(explicitProjectName?: string): Promise<{
+    projectName?: string
+    repoPath?: string
+  }> {
+    if (explicitProjectName?.trim()) {
+      const wanted = explicitProjectName.trim()
+      const matchedWs = [...workspacesById.values()].find(
+        (ws) =>
+          basename(ws.path).toLowerCase() === wanted.toLowerCase() ||
+          ws.name.toLowerCase() === wanted.toLowerCase()
+      )
+      return {
+        projectName: wanted,
+        ...(matchedWs?.path ? { repoPath: matchedWs.path } : {})
+      }
+    }
+    const ctx = await orca.host.call('workspace.readContext').catch(() => null)
+    const wsId = ctx?.workspaceId ?? activeContext?.workspaceId
+    const wsPath =
+      (wsId ? workspacesById.get(wsId)?.path : undefined) ??
+      extractWorkspacePathFromId(wsId) ??
+      undefined
+    const projName = resolveActiveProjectName(wsId) ?? ctx?.displayName ?? activeContext?.displayName
+    return {
+      ...(projName ? { projectName: projName } : {}),
+      ...(wsPath ? { repoPath: wsPath } : {})
+    }
+  }
+
+  async function handleSyncOrCreateBot(args: {
+    slug: string
+    botFolder?: string
+    projectName?: string
+  }) {
+    const bot = botsBySlug.get(slugify(args.slug))
+    if (!bot) {
+      throw new Error(`Unknown pack bot: ${args.slug}`)
+    }
+    const packDir = localPackDir(bot.packSlug)
+    if (!existsSync(packDir)) {
+      throw new Error(`Pack "${bot.packSlug}" is not cloned locally yet. Sync packs first.`)
+    }
+    const proj = await resolveProjectContext(args.projectName)
+    const installed = listInstalledOrcaBots()
+    const target =
+      (args.botFolder ? installed.find((b) => b.folder === args.botFolder || b.folderPath === args.botFolder) : null) ??
+      findMatchingInstalledBot(installed, bot, proj.projectName)
+
+    const suggestedName = suggestedProjectBotName(bot, proj.projectName)
+    if (!target) {
+      return {
+        snapshot: buildSnapshot(),
+        synced: false,
+        needsUiCreation: true,
+        suggestedName,
+        harness: bot.harness,
+        message:
+          `Orca requires creating new bots from the Bots sidebar ("New bot") because bots.create is owner-only. ` +
+          `Create a bot named "${suggestedName}" using "${bot.harness}", then click "Sync bot from pack" to apply its SOUL.md, skills, and settings.`
+      }
+    }
+
+    const res = syncPackBotToHome({
+      bot,
+      botHomeDir: target.folderPath,
+      botName: target.name,
+      packDir,
+      project: proj.projectName ? { name: proj.projectName, path: proj.repoPath } : undefined
+    })
+    orca.log(res.message)
+    publishSnapshot()
+    return {
+      snapshot: buildSnapshot(),
+      synced: true,
+      suggestedName: target.name,
+      harness: bot.harness,
+      botFolder: target.folderPath,
+      message: res.message
+    }
+  }
+
+  orca.panels.handle('packs.createProjectBot', async (req) => handleSyncOrCreateBot(req))
+  orca.panels.handle('packs.syncBot', async (req) => handleSyncOrCreateBot(req))
 
   // Command palette entries.
   orca.commands.register('open-panel', async () => {

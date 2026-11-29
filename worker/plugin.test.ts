@@ -5,15 +5,18 @@ import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as main from './main'
 import { extractWorkspacePathFromId, matchAgentByLabel } from './main'
-import { loadPackFromDir, parseAgentMarkdown } from './pack-parser'
+import { loadPackFromDir, parseAgentMarkdown, parseBotMarkdown } from './pack-parser'
 import { packSlugFromUrl, parsePackUrls } from './pack-sync'
 import { buildPackLaunchCommand } from './shell-builder'
 import {
   loadPackWithOverrides,
   removeLocalAgentOverride,
   saveAgentToPack,
-  serializeAgentMarkdown
+  saveBotToPack,
+  serializeAgentMarkdown,
+  serializeBotMarkdown
 } from './pack-writer'
+import { listInstalledOrcaBots, syncPackBotToHome } from './bot-sync'
 import { provisionWorkspaceForAgent } from './workspace-provisioner'
 
 function posixScript(command: string): string {
@@ -409,6 +412,95 @@ test('serializes agent.md cleanly, commits & pushes to writable repo, and falls 
     const restored = loadPackWithOverrides(cloneDir, 'demo-pack', bareRemote, homeDir)
     assert.equal(Boolean(restored.hasLocalChanges), false)
     assert.equal(restored.agents[0]?.name, 'Cody')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('parses, serializes, saves, and syncs pack bots into Orca bot home folders', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'orca-agent-packs-bots-'))
+  try {
+    const md = serializeBotMarkdown({
+      slug: 'captain',
+      name: 'Captain',
+      description: 'Per-project Orca coordinator',
+      harness: 'claude',
+      model: 'claude-opus-5-5',
+      effort: 'high',
+      skills: ['diagnose', 'github-git'],
+      automations: [
+        {
+          name: 'Captain sweep',
+          schedule: '0 */2 * * *',
+          prompt: 'Sweep active workers.',
+          enabled: false
+        }
+      ],
+      soul: 'You are Captain for {{project}}.'
+    })
+    const parsed = parseBotMarkdown(md, 'captain', 'demo-pack', 'https://example.invalid/pack.git')
+    assert.ok(parsed)
+    assert.equal(parsed.name, 'Captain')
+    assert.equal(parsed.harness, 'claude')
+    assert.equal(parsed.model, 'claude-opus-5-5')
+    assert.equal(parsed.effort, 'high')
+    assert.deepEqual(parsed.skills, ['diagnose', 'github-git'])
+    assert.equal(parsed.automations.length, 1)
+    assert.equal(parsed.automations[0]?.schedule, '0 */2 * * *')
+
+    const packDir = join(root, 'pack')
+    const homeDir = join(root, 'home')
+    mkdirSync(join(packDir, 'skills', 'diagnose'), { recursive: true })
+    writeFileSync(join(packDir, 'skills', 'diagnose', 'SKILL.md'), '---\nname: diagnose\n---\n')
+    const botHome = join(homeDir, '.orca', 'bots', 'captain-orca-agent-packs')
+    mkdirSync(botHome, { recursive: true })
+    writeFileSync(
+      join(botHome, 'bot.json'),
+      JSON.stringify({ id: 'bot-1', name: 'Captain (orca-agent-packs)', agent: 'claude' })
+    )
+    writeFileSync(join(botHome, 'MEMORY.md'), '# Memory\n- Keep existing memory.\n')
+
+    const installed = listInstalledOrcaBots(homeDir)
+    assert.equal(installed.length, 1)
+    assert.equal(installed[0]?.name, 'Captain (orca-agent-packs)')
+
+    const synced = syncPackBotToHome({
+      bot: parsed,
+      botHomeDir: botHome,
+      botName: 'Captain (orca-agent-packs)',
+      packDir,
+      project: { name: 'orca-agent-packs', path: '/repo/orca-agent-packs' }
+    })
+    assert.equal(synced.synced, true)
+    assert.ok(readFileSync(join(botHome, 'SOUL.md'), 'utf8').includes('You are Captain for orca-agent-packs.'))
+    assert.ok(readFileSync(join(botHome, 'MEMORY.md'), 'utf8').includes('Keep existing memory.'))
+    assert.ok(existsSync(join(botHome, '.agents', 'skills', 'diagnose', 'SKILL.md')))
+    assert.ok(existsSync(join(botHome, '.claude', 'skills', 'diagnose', 'SKILL.md')))
+    const settings = JSON.parse(readFileSync(join(botHome, '.claude', 'settings.local.json'), 'utf8'))
+    assert.equal(settings.model, 'claude-opus-5-5')
+    assert.equal(settings.effortLevel, 'high')
+
+    const saved = await saveBotToPack({
+      packDir,
+      packSlug: 'demo-pack',
+      packUrl: 'https://example.invalid/pack.git',
+      home: homeDir,
+      input: {
+        slug: 'captain',
+        name: 'Captain',
+        description: 'Local override bot',
+        harness: 'claude',
+        model: 'claude-opus-5-5',
+        effort: 'high',
+        skills: ['diagnose'],
+        automations: [],
+        soul: 'Local Captain soul.'
+      }
+    })
+    assert.equal(saved.hasLocalChanges, true)
+    const loaded = loadPackWithOverrides(packDir, 'demo-pack', 'https://example.invalid/pack.git', homeDir)
+    assert.equal(loaded.bots.length, 1)
+    assert.equal(loaded.bots[0]?.hasLocalChanges, true)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

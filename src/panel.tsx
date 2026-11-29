@@ -27,12 +27,20 @@ import {
   Textarea,
   type PanelContext
 } from 'orca'
-import type { McpServerSpec, PackAgentSummary, PacksSnapshot } from './protocol'
+import type {
+  BotAutomationSpec,
+  McpServerSpec,
+  PackAgentSummary,
+  PackBotSummary,
+  PacksSnapshot
+} from './protocol'
 
 const EMPTY_SNAPSHOT: PacksSnapshot = {
   packUrlsText: '',
   packs: [],
   agents: [],
+  bots: [],
+  installedBots: [],
   syncing: false,
   selectedAgentSlug: null,
   activeWorkspace: null
@@ -75,14 +83,31 @@ interface AgentEditorDraft {
   hasLocalChanges: boolean
 }
 
+interface BotEditorDraft {
+  mode: 'create' | 'edit' | 'duplicate'
+  packSlug: string
+  originalSlug?: string
+  name: string
+  slug: string
+  description: string
+  harness: string
+  model: string
+  effort: string
+  skills: string[]
+  automationsJson: string
+  soul: string
+  hasLocalChanges: boolean
+}
+
 const snapshot = atom<PacksSnapshot>('packs-snapshot', EMPTY_SNAPSHOT)
 const loading = atom(true)
-const activeTab = atom<'agents' | 'packs'>('active-tab', 'agents')
+const activeTab = atom<'agents' | 'bots' | 'packs'>('active-tab', 'agents')
 const filterText = atom('filter', '')
 const launchPrompt = atom('launch-prompt', '')
 const newPackUrl = atom('new-pack-url', '')
 const busyAction = atom<string | null>(null)
 const editorDraft = atom<AgentEditorDraft | null>(null)
+const botEditorDraft = atom<BotEditorDraft | null>(null)
 const savingEditor = atom(false)
 const notice = atom<{
   tone: 'success' | 'warning' | 'danger' | 'neutral'
@@ -129,7 +154,7 @@ async function syncPacks(): Promise<void> {
       set(notice, {
         tone: 'success',
         title: 'Synced',
-        text: `Synced ${next.packs.length} pack(s), ${next.agents.length} agent(s).`
+        text: `Synced ${next.packs.length} pack(s), ${next.agents.length} agent(s), ${next.bots.length} bot(s).`
       })
     }
   } catch (error) {
@@ -161,7 +186,7 @@ async function addPackSource(): Promise<void> {
       set(notice, {
         tone: 'success',
         title: 'Pack added',
-        text: `Synced ${next.packs.length} pack(s), ${next.agents.length} agent(s).`
+        text: `Synced ${next.packs.length} pack(s), ${next.agents.length} agent(s), ${next.bots.length} bot(s).`
       })
     }
   } catch (error) {
@@ -253,7 +278,7 @@ function openCreateAgent(): void {
     set(notice, {
       tone: 'warning',
       title: 'Add a pack first',
-      text: 'Configure at least one pack Git URL in the Packs tab before creating an agent.'
+      text: 'Configure at least one pack Git URL in the Packs tab first.'
     })
     return
   }
@@ -295,12 +320,11 @@ function openEditAgent(agent: PackAgentSummary): void {
 
 function openDuplicateAgent(agent: PackAgentSummary): void {
   set(activeTab, 'agents')
-  const copySlug = `${agent.slug}-copy`
   set(editorDraft, {
     mode: 'duplicate',
     packSlug: agent.packSlug,
     name: `${agent.name} Copy`,
-    slug: copySlug,
+    slug: `${agent.slug}-copy`,
     description: agent.description,
     harness: agent.harness,
     model: agent.model ?? '',
@@ -334,11 +358,7 @@ async function saveEditorDraft(): Promise<void> {
   if (!draft) return
   const slug = slugifyClient(draft.slug || draft.name)
   if (!slug) {
-    set(notice, {
-      tone: 'danger',
-      title: 'Missing name',
-      text: 'Enter a name or slug for this agent.'
-    })
+    set(notice, { tone: 'danger', title: 'Missing name', text: 'Enter a name or slug for this agent.' })
     return
   }
   let parsedMcp: Record<string, McpServerSpec> = {}
@@ -414,6 +434,220 @@ async function resetAgentOverride(packSlug: string, slug: string): Promise<void>
     })
   } finally {
     set(savingEditor, false)
+  }
+}
+
+function openCreateBot(): void {
+  const data = read(snapshot)
+  const firstPack = data.packs[0]
+  if (!firstPack) {
+    set(activeTab, 'packs')
+    set(notice, {
+      tone: 'warning',
+      title: 'Add a pack first',
+      text: 'Configure at least one pack Git URL in the Packs tab first.'
+    })
+    return
+  }
+  set(activeTab, 'bots')
+  set(botEditorDraft, {
+    mode: 'create',
+    packSlug: firstPack.slug,
+    name: '',
+    slug: '',
+    description: '',
+    harness: 'claude',
+    model: '',
+    effort: '__default__',
+    skills: [],
+    automationsJson: '[]',
+    soul: '',
+    hasLocalChanges: false
+  })
+}
+
+function openEditBot(bot: PackBotSummary): void {
+  set(activeTab, 'bots')
+  set(botEditorDraft, {
+    mode: 'edit',
+    packSlug: bot.packSlug,
+    originalSlug: bot.slug,
+    name: bot.name,
+    slug: bot.slug,
+    description: bot.description,
+    harness: bot.harness,
+    model: bot.model ?? '',
+    effort: bot.effort ?? '__default__',
+    skills: [...bot.skills],
+    automationsJson: bot.automations.length > 0 ? JSON.stringify(bot.automations, null, 2) : '[]',
+    soul: bot.soul,
+    hasLocalChanges: bot.hasLocalChanges
+  })
+}
+
+function openDuplicateBot(bot: PackBotSummary): void {
+  set(activeTab, 'bots')
+  set(botEditorDraft, {
+    mode: 'duplicate',
+    packSlug: bot.packSlug,
+    name: `${bot.name} Copy`,
+    slug: `${bot.slug}-copy`,
+    description: bot.description,
+    harness: bot.harness,
+    model: bot.model ?? '',
+    effort: bot.effort ?? '__default__',
+    skills: [...bot.skills],
+    automationsJson: bot.automations.length > 0 ? JSON.stringify(bot.automations, null, 2) : '[]',
+    soul: bot.soul,
+    hasLocalChanges: false
+  })
+}
+
+function updateBotDraft(patch: Partial<BotEditorDraft>): void {
+  const current = read(botEditorDraft)
+  if (!current) return
+  set(botEditorDraft, { ...current, ...patch })
+}
+
+function toggleBotDraftSkill(skill: string, checked: boolean): void {
+  const current = read(botEditorDraft)
+  if (!current) return
+  const next = checked
+    ? current.skills.includes(skill)
+      ? current.skills
+      : [...current.skills, skill]
+    : current.skills.filter((s) => s !== skill)
+  set(botEditorDraft, { ...current, skills: next })
+}
+
+async function saveBotDraft(): Promise<void> {
+  const draft = read(botEditorDraft)
+  if (!draft) return
+  const slug = slugifyClient(draft.slug || draft.name)
+  if (!slug) {
+    set(notice, { tone: 'danger', title: 'Missing name', text: 'Enter a name or slug for this bot.' })
+    return
+  }
+  let automations: BotAutomationSpec[] = []
+  const trimmedAuto = draft.automationsJson.trim()
+  if (trimmedAuto && trimmedAuto !== '[]') {
+    try {
+      const parsed = JSON.parse(trimmedAuto)
+      if (!Array.isArray(parsed)) {
+        throw new Error('Automations must be a JSON array.')
+      }
+      automations = parsed as BotAutomationSpec[]
+    } catch (error) {
+      set(notice, {
+        tone: 'danger',
+        title: 'Invalid Automations JSON',
+        text: error instanceof Error ? error.message : String(error)
+      })
+      return
+    }
+  }
+
+  set(savingEditor, true)
+  set(notice, null)
+  try {
+    const res = await plugin.request('packs.saveBot', {
+      packSlug: draft.packSlug,
+      ...(draft.mode === 'edit' && draft.originalSlug ? { originalSlug: draft.originalSlug } : {}),
+      slug,
+      name: draft.name.trim() || slug,
+      description: draft.description.trim(),
+      harness: draft.harness,
+      ...(draft.model.trim() ? { model: draft.model.trim() } : {}),
+      ...(draft.effort && draft.effort !== '__default__' ? { effort: draft.effort } : {}),
+      skills: draft.skills,
+      automations,
+      soul: draft.soul
+    })
+    set(snapshot, res.snapshot)
+    set(botEditorDraft, null)
+    set(notice, {
+      tone: res.pushed ? 'success' : 'warning',
+      title: res.pushed ? 'Saved bot to pack repo' : 'Saved bot as local override',
+      text: res.message
+    })
+  } catch (error) {
+    set(notice, {
+      tone: 'danger',
+      title: 'Save bot failed',
+      text: error instanceof Error ? error.message : String(error)
+    })
+  } finally {
+    set(savingEditor, false)
+  }
+}
+
+async function resetBotOverride(packSlug: string, slug: string): Promise<void> {
+  set(savingEditor, true)
+  set(notice, null)
+  try {
+    const next = await plugin.request('packs.resetBotOverride', { packSlug, slug })
+    set(snapshot, next)
+    set(botEditorDraft, null)
+    set(notice, {
+      tone: 'neutral',
+      title: 'Local override discarded',
+      text: `Restored bot "${slug}" from ${packSlug}.`
+    })
+  } catch (error) {
+    set(notice, {
+      tone: 'danger',
+      title: 'Reset failed',
+      text: error instanceof Error ? error.message : String(error)
+    })
+  } finally {
+    set(savingEditor, false)
+  }
+}
+
+async function createProjectBot(bot: PackBotSummary): Promise<void> {
+  set(busyAction, `bot-create:${bot.slug}`)
+  set(notice, null)
+  try {
+    const res = await plugin.request('packs.createProjectBot', { slug: bot.slug })
+    set(snapshot, res.snapshot)
+    set(notice, {
+      tone: res.synced ? 'success' : 'warning',
+      title: res.synced ? `Synced ${res.suggestedName}` : `Create "${res.suggestedName}" in Bots`,
+      text: res.message
+    })
+  } catch (error) {
+    set(notice, {
+      tone: 'danger',
+      title: 'Create bot failed',
+      text: error instanceof Error ? error.message : String(error)
+    })
+  } finally {
+    set(busyAction, null)
+  }
+}
+
+async function syncBotFromPack(bot: PackBotSummary, botFolder?: string): Promise<void> {
+  set(busyAction, `bot-sync:${bot.slug}`)
+  set(notice, null)
+  try {
+    const res = await plugin.request('packs.syncBot', {
+      slug: bot.slug,
+      ...(botFolder ? { botFolder } : {})
+    })
+    set(snapshot, res.snapshot)
+    set(notice, {
+      tone: res.synced ? 'success' : 'warning',
+      title: res.synced ? `Synced ${res.suggestedName}` : 'No matching Orca bot yet',
+      text: res.message
+    })
+  } catch (error) {
+    set(notice, {
+      tone: 'danger',
+      title: 'Sync bot failed',
+      text: error instanceof Error ? error.message : String(error)
+    })
+  } finally {
+    set(busyAction, null)
   }
 }
 
@@ -594,6 +828,173 @@ function AgentEditor({
   )
 }
 
+function BotEditor({
+  draft,
+  data,
+  saving
+}: {
+  draft: BotEditorDraft
+  data: PacksSnapshot
+  saving: boolean
+}) {
+  const pack = data.packs.find((p) => p.slug === draft.packSlug) ?? data.packs[0]
+  const availableSkills = Array.from(new Set([...(pack?.skills ?? []), ...draft.skills])).sort()
+  const packOptions = data.packs.map((p) => ({ value: p.slug, label: p.slug }))
+  const harnessOptions = HARNESS_OPTIONS.some((o) => o.value === draft.harness)
+    ? HARNESS_OPTIONS
+    : [...HARNESS_OPTIONS, { value: draft.harness, label: draft.harness }]
+
+  const heading =
+    draft.mode === 'create'
+      ? 'New Bot'
+      : draft.mode === 'duplicate'
+        ? 'Duplicate Bot'
+        : `Edit Bot: ${draft.name || draft.slug}`
+
+  return (
+    <Card
+      title={heading}
+      description="Stored in bots/<slug>/bot.md. Commits & pushes when writable, or saves a local override."
+    >
+      <Stack gap="sm">
+        {packOptions.length > 1 ? (
+          <Select
+            label="Pack"
+            value={draft.packSlug}
+            disabled={draft.mode === 'edit' || saving}
+            options={packOptions}
+            onChange={(value) => updateBotDraft({ packSlug: value })}
+          />
+        ) : null}
+
+        <Input
+          label="Name"
+          placeholder="Captain"
+          value={draft.name}
+          disabled={saving}
+          onChange={(value) =>
+            updateBotDraft({
+              name: value,
+              ...(draft.mode !== 'edit' ? { slug: slugifyClient(value) } : {})
+            })
+          }
+        />
+
+        <Input
+          label="Slug (bots/<slug>/bot.md)"
+          placeholder="captain"
+          value={draft.slug}
+          disabled={saving}
+          onChange={(value) => updateBotDraft({ slug: value })}
+        />
+
+        <Input
+          label="Description"
+          placeholder="Per-project coordinator"
+          value={draft.description}
+          disabled={saving}
+          onChange={(value) => updateBotDraft({ description: value })}
+        />
+
+        <Select
+          label="Harness"
+          value={draft.harness}
+          disabled={saving}
+          options={harnessOptions}
+          onChange={(value) => updateBotDraft({ harness: value })}
+        />
+
+        <Input
+          label="Model"
+          placeholder="e.g. claude-opus-5-5"
+          value={draft.model}
+          disabled={saving}
+          onChange={(value) => updateBotDraft({ model: value })}
+        />
+
+        <Select
+          label="Effort"
+          value={draft.effort || '__default__'}
+          disabled={saving}
+          options={EFFORT_OPTIONS}
+          onChange={(value) => updateBotDraft({ effort: value })}
+        />
+
+        <Field
+          label={`Skills (${draft.skills.length}/${availableSkills.length})`}
+          description="Provisioned into the bot's home folder when synced."
+        >
+          {availableSkills.length === 0 ? (
+            <Text muted size="xs">
+              No skills found in pack {draft.packSlug}.
+            </Text>
+          ) : (
+            <Stack gap="xs">
+              {availableSkills.map((skill) => (
+                <Checkbox
+                  key={skill}
+                  label={skill}
+                  checked={draft.skills.includes(skill)}
+                  disabled={saving}
+                  onChange={(checked) => toggleBotDraftSkill(skill, checked)}
+                />
+              ))}
+            </Stack>
+          )}
+        </Field>
+
+        <Textarea
+          label="Automations (JSON array, optional)"
+          placeholder='[{"name": "Sweep", "schedule": "0 */2 * * *", "prompt": "..."}]'
+          rows={4}
+          value={draft.automationsJson}
+          disabled={saving}
+          onChange={(value) => updateBotDraft({ automationsJson: value })}
+        />
+
+        <Textarea
+          label="SOUL.md instructions"
+          placeholder="Soul and operating rules for this bot..."
+          rows={10}
+          value={draft.soul}
+          disabled={saving}
+          onChange={(value) => updateBotDraft({ soul: value })}
+        />
+
+        <Row gap="xs" wrap>
+          <Button
+            variant="solid"
+            icon="check"
+            disabled={saving}
+            onPress={() => void saveBotDraft()}
+          >
+            {saving ? 'Saving…' : 'Save & push'}
+          </Button>
+          <Button
+            variant="ghost"
+            icon="close"
+            disabled={saving}
+            onPress={() => set(botEditorDraft, null)}
+          >
+            Cancel
+          </Button>
+          {draft.mode === 'edit' && draft.hasLocalChanges && draft.originalSlug ? (
+            <Button
+              variant="ghost"
+              tone="danger"
+              icon="refresh"
+              disabled={saving}
+              onPress={() => void resetBotOverride(draft.packSlug, draft.originalSlug!)}
+            >
+              Reset local override
+            </Button>
+          ) : null}
+        </Row>
+      </Stack>
+    </Card>
+  )
+}
+
 function AgentCard({
   agent,
   busy,
@@ -610,10 +1011,7 @@ function AgentCard({
     ...(agent.model ? [{ label: 'Model', value: agent.model, code: true }] : []),
     ...(agent.effort ? [{ label: 'Effort', value: agent.effort, code: true }] : []),
     { label: 'Pack', value: agent.packSlug, code: true },
-    {
-      label: 'Skills',
-      value: agent.skills.length > 0 ? agent.skills.join(', ') : 'None'
-    },
+    { label: 'Skills', value: agent.skills.length > 0 ? agent.skills.join(', ') : 'None' },
     ...(agent.mcpServers.length > 0
       ? [{ label: 'MCP servers', value: agent.mcpServers.join(', '), code: true }]
       : [])
@@ -690,6 +1088,103 @@ function AgentCard({
   )
 }
 
+function BotCard({
+  bot,
+  busy,
+  projectName
+}: {
+  bot: PackBotSummary
+  busy: string | null
+  projectName?: string
+}) {
+  const isCreating = busy === `bot-create:${bot.slug}`
+  const isSyncing = busy === `bot-sync:${bot.slug}`
+  const metaItems = [
+    { label: 'Harness', value: bot.harness, code: true },
+    ...(bot.model ? [{ label: 'Model', value: bot.model, code: true }] : []),
+    ...(bot.effort ? [{ label: 'Effort', value: bot.effort, code: true }] : []),
+    { label: 'Pack', value: bot.packSlug, code: true },
+    { label: 'Skills', value: bot.skills.length > 0 ? bot.skills.join(', ') : 'None' },
+    ...(bot.automations.length > 0
+      ? [{ label: 'Automations', value: bot.automations.map((a) => a.name).join(', ') }]
+      : [])
+  ]
+
+  return (
+    <Card
+      title={bot.name}
+      description={bot.description || `Orca bot template from ${bot.packSlug}.`}
+    >
+      <Stack gap="sm">
+        <Row gap="xs" wrap>
+          <Badge tone="accent">{bot.harness}</Badge>
+          {bot.model ? <Badge tone="neutral">{bot.model}</Badge> : null}
+          {bot.effort ? <Badge tone="warning">{bot.effort}</Badge> : null}
+          <Badge tone="neutral">{bot.skills.length} skills</Badge>
+          {bot.automations.length > 0 ? (
+            <Badge tone="neutral">{bot.automations.length} automations</Badge>
+          ) : null}
+          {bot.hasLocalChanges ? <Badge tone="warning">local changes</Badge> : null}
+        </Row>
+
+        <Row gap="xs" wrap>
+          <Button
+            variant="solid"
+            icon="bot"
+            disabled={Boolean(busy)}
+            onPress={() => void createProjectBot(bot)}
+          >
+            {isCreating
+              ? 'Preparing…'
+              : projectName
+                ? `Create bot for ${projectName}`
+                : 'Create bot for this project'}
+          </Button>
+          <Button
+            variant="outline"
+            icon="refresh"
+            disabled={Boolean(busy)}
+            onPress={() => void syncBotFromPack(bot)}
+          >
+            {isSyncing ? 'Syncing…' : 'Sync bot from pack'}
+          </Button>
+          <Button
+            variant="ghost"
+            icon="edit"
+            disabled={Boolean(busy)}
+            onPress={() => openEditBot(bot)}
+          >
+            Edit
+          </Button>
+          <Button
+            variant="ghost"
+            icon="copy"
+            disabled={Boolean(busy)}
+            onPress={() => openDuplicateBot(bot)}
+          >
+            Duplicate
+          </Button>
+        </Row>
+
+        <Collapsible title="SOUL.md & settings">
+          <Stack gap="xs">
+            <KeyValue label={`${bot.name} settings`} items={metaItems} />
+            {bot.soulPreview ? (
+              <Text muted size="xs">
+                {bot.soulPreview}
+              </Text>
+            ) : (
+              <Text muted size="xs">
+                No SOUL.md body defined in bot.md.
+              </Text>
+            )}
+          </Stack>
+        </Collapsible>
+      </Stack>
+    </Card>
+  )
+}
+
 export default function Panel() {
   const data = read(snapshot)
   const isLoading = read(loading)
@@ -698,6 +1193,7 @@ export default function Panel() {
   const activeNotice = read(notice)
   const currentBusy = read(busyAction)
   const draft = read(editorDraft)
+  const bDraft = read(botEditorDraft)
   const isSaving = read(savingEditor)
 
   const syncErrors = data.packs.filter((p) => p.status === 'error' && p.error)
@@ -723,9 +1219,9 @@ export default function Panel() {
             size="sm"
             icon="add"
             disabled={data.packs.length === 0 || isSaving}
-            onPress={() => openCreateAgent()}
+            onPress={() => (tab === 'bots' ? openCreateBot() : openCreateAgent())}
           >
-            New
+            {tab === 'bots' ? 'New bot' : 'New'}
           </Button>
           <IconButton
             icon="refresh"
@@ -776,7 +1272,9 @@ export default function Panel() {
         <Tabs
           label="Agent Packs views"
           value={tab}
-          onChange={(next) => set(activeTab, next === 'packs' ? 'packs' : 'agents')}
+          onChange={(next) =>
+            set(activeTab, next === 'bots' ? 'bots' : next === 'packs' ? 'packs' : 'agents')
+          }
         >
           <Tab value="agents" label={`Agents (${data.agents.length})`} icon="agent">
             <Stack gap="md">
@@ -837,6 +1335,65 @@ export default function Panel() {
             </Stack>
           </Tab>
 
+          <Tab value="bots" label={`Bots (${data.bots.length})`} icon="bot">
+            <Stack gap="md">
+              {bDraft ? (
+                <BotEditor draft={bDraft} data={data} saving={isSaving} />
+              ) : (
+                <Stack gap="md">
+                  {data.bots.length === 0 ? (
+                    <EmptyState
+                      title="No pack bots yet"
+                      description="Add bots/<slug>/bot.md to a pack or click New bot above."
+                      icon="bot"
+                    />
+                  ) : (
+                    <Stack gap="sm">
+                      {data.bots.map((bot) => (
+                        <BotCard
+                          key={`${bot.packSlug}:${bot.slug}`}
+                          bot={bot}
+                          busy={currentBusy}
+                          projectName={data.activeWorkspace?.projectName}
+                        />
+                      ))}
+                    </Stack>
+                  )}
+
+                  <Separator />
+
+                  <Collapsible
+                    title={`Installed Orca bots (${data.installedBots.length})`}
+                    defaultOpen={data.installedBots.length > 0}
+                  >
+                    {data.installedBots.length === 0 ? (
+                      <Text muted size="xs">
+                        No bots created in Orca yet. Click New bot in Orca's left Bots sidebar, then click Sync bot from pack above.
+                      </Text>
+                    ) : (
+                      <Stack gap="xs">
+                        {data.installedBots.map((ib) => (
+                          <Card key={ib.id} title={ib.name} description={`~/.orca/bots/${ib.folder}`}>
+                            <Stack gap="xs">
+                              <Row gap="xs" wrap>
+                                <Badge tone="accent">{ib.agent}</Badge>
+                              </Row>
+                              {ib.soulPreview ? (
+                                <Text muted size="xs">
+                                  {ib.soulPreview}
+                                </Text>
+                              ) : null}
+                            </Stack>
+                          </Card>
+                        ))}
+                      </Stack>
+                    )}
+                  </Collapsible>
+                </Stack>
+              )}
+            </Stack>
+          </Tab>
+
           <Tab value="packs" label={`Packs (${data.packs.length})`} icon="package">
             <Stack gap="md">
               <Card
@@ -870,7 +1427,7 @@ export default function Panel() {
               {data.packs.length === 0 ? (
                 <EmptyState
                   title="No pack sources yet"
-                  description="Add a pack Git URL above to load agents and skills."
+                  description="Add a pack Git URL above to load agents, bots, and skills."
                   icon="package"
                 />
               ) : (
@@ -891,6 +1448,7 @@ export default function Panel() {
                             {pack.status}
                           </Badge>
                           <Badge tone="neutral">{pack.agentCount} agents</Badge>
+                          <Badge tone="neutral">{pack.botCount} bots</Badge>
                           <Badge tone="neutral">{pack.skillCount} skills</Badge>
                           {pack.hasLocalChanges ? (
                             <Badge tone="warning">local changes</Badge>

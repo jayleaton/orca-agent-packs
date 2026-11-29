@@ -40,8 +40,19 @@ A pack is any Git repository with:
 ```text
 <pack-repo>/
   agents/<slug>/agent.md   # YAML frontmatter + markdown instructions body
+  bots/<slug>/bot.md       # YAML frontmatter + SOUL.md markdown body
   skills/<skill>/SKILL.md  # Agent Skills format (+ optional references/, scripts/)
 ```
+
+### Bots (`bots/<slug>/bot.md`) & Orca Bot Storage
+- Orca stores each bot in `~/.orca/bots/<folder>/` (`SOUL.md`, `MEMORY.md`, `memory/`, `AGENTS.md`, `CLAUDE.md`, `bot.json`) and registers its metadata in Orca's `profile-state.db`.
+- **Orca limitation (`bots.create` is `ownerOnly`):** Orca 1.4.281 exposes no plugin host API to create a new bot record in `profile-state.db`, and `orca bot create` only supports `--offer` from inside a bot chat. New bots are created via **New bot** in Orca's Bots sidebar (owner action).
+- Once a bot exists in Orca, `agent-packs` syncs it directly from `bots/<slug>/bot.md` via **Sync bot from pack** (updating `SOUL.md` with project scope, provisioning only its declared skills into `.agents/skills` and harness skill dirs, and writing harness model/effort config — while preserving `MEMORY.md` and Orca's `bot.json`).
+
+### Management Panel & Sync Behavior
+- Open **Agent Packs** from the right-sidebar activity bar (`bot` icon) or via the command palette (**Open Agent Packs**).
+- Manage **Agents**, **Bots**, and **Packs** in place: create, edit, duplicate, toggle skills via checkboxes, edit MCP JSON / instructions / SOUL.md, and add or remove pack URLs with sync errors surfaced directly in the panel.
+- Saving an agent or bot commits and pushes to the pack repository (or opens and squash-merges a PR via `gh` when the pack's default branch has a PR-only ruleset). When write access is unavailable or offline, edits are stored as local overrides under `~/.orca-packs/.overrides/<pack>/` with a visible **local changes** badge and a **Reset local override** action.
 
 Supported `agent.md` frontmatter keys:
 
