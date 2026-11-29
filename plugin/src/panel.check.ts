@@ -9,6 +9,7 @@ export default defineCheck({
         agents: [],
         bots: [],
         installedBots: [],
+        workspaceRecords: [],
         syncing: false,
         selectedAgentSlug: null,
         activeWorkspace: null
@@ -92,6 +93,27 @@ export default defineCheck({
             folderPath: '/Users/me/.orca/bots/captain-orca-agent-packs',
             agent: 'claude',
             soulPreview: 'You are Captain for orca-agent-packs.'
+          }
+        ],
+        workspaceRecords: [
+          {
+            workspaceName: 'cody-demo',
+            workspacePath: '/Users/me/orca/workspaces/orca-agent-packs/cody-demo',
+            host: 'studio-01',
+            mode: 'chat-provision',
+            agentSlug: 'cody',
+            agentName: 'Cody',
+            packSlug: 'jayleaton-agent-pack',
+            harness: 'antigravity',
+            requestedModel: 'gemini-4-neon',
+            requestedEffort: 'high',
+            skillsDir: '.agents/skills',
+            skills: ['diagnose', 'github-git', 'principle-prove-it-works'],
+            instructionsFile: '.agents/rules/agent-pack.md',
+            envVarsConfigured: [],
+            envNote: 'antigravity does not read arbitrary shell env vars from workspace config in Chat UI mode; see .orca-pack-record.json',
+            recordedAt: '2026-11-29T12:00:00.000Z',
+            updatedAt: '2026-11-29T12:00:00.000Z'
           }
         ],
         syncing: false,

@@ -71,6 +71,7 @@ export interface PackSummary {
   url: string
   status: 'ready' | 'syncing' | 'error'
   error?: string
+  recoveryNote?: string
   lastSyncedAt?: number
   agentCount: number
   botCount: number
@@ -79,12 +80,37 @@ export interface PackSummary {
   hasLocalChanges: boolean
 }
 
+export interface WorkspaceRecordEntry {
+  workspacePath: string
+  workspaceName: string
+  workspaceId?: string
+  host: string
+  mode: 'chat-provision' | 'terminal-launch'
+  agentSlug: string
+  agentName: string
+  packSlug: string
+  harness: string
+  requestedModel?: string
+  requestedEffort?: string
+  observedModel?: string
+  observedEffort?: string
+  observedSource?: string
+  skillsDir: string
+  skills: string[]
+  instructionsFile?: string
+  envVarsConfigured: string[]
+  envNote?: string
+  recordedAt: string
+  updatedAt: string
+}
+
 export interface PacksSnapshot {
   packUrlsText: string
   packs: PackSummary[]
   agents: PackAgentSummary[]
   bots: PackBotSummary[]
   installedBots: InstalledOrcaBotSummary[]
+  workspaceRecords: WorkspaceRecordEntry[]
   syncing: boolean
   selectedAgentSlug: string | null
   activeWorkspace: {
@@ -211,6 +237,10 @@ declare module 'orca' {
     'packs.syncBot': {
       input: { slug: string; botFolder?: string; projectName?: string }
       output: SyncBotActionResponse
+    }
+    'packs.workspaceRecords': {
+      input?: { workspacePath?: string; limit?: number }
+      output: { host: string; records: WorkspaceRecordEntry[] }
     }
   }
   interface PluginPanelEvents {

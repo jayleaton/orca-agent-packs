@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
+import { hostname } from 'node:os'
 import { basename } from 'node:path'
 import { promisify } from 'node:util'
 import type { OrcaWorkerApi } from 'orca/worker'
@@ -34,6 +35,11 @@ import {
 } from './pack-writer'
 import { buildPackLaunchCommand } from './shell-builder'
 import { provisionWorkspaceForAgent, type ProvisionResult } from './workspace-provisioner'
+import {
+  formatWorkspaceRecordLogLine,
+  listWorkspaceRecords,
+  recordWorkspaceEntry
+} from './workspace-records'
 
 const execFileAsync = promisify(execFile)
 
@@ -279,6 +285,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       agents: agents.map(toAgentSummary),
       bots: bots.map(toBotSummary),
       installedBots,
+      workspaceRecords: listWorkspaceRecords({ limit: 20 }),
       syncing,
       selectedAgentSlug,
       activeWorkspace: activeWs
@@ -407,6 +414,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             slug,
             url,
             status: 'ready',
+            ...(synced.recoveryNote ? { recoveryNote: synced.recoveryNote } : {}),
             lastSyncedAt: Date.now(),
             agentCount: loaded.agents.length,
             botCount: loaded.bots.length,
@@ -414,7 +422,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             skills: loaded.skills,
             hasLocalChanges: Boolean(loaded.hasLocalChanges)
           })
-          orca.log(`Synced pack ${slug}: ${loaded.agents.length} agents, ${loaded.bots.length} bots, ${loaded.skills.length} skills`)
+          orca.log(
+            `Synced pack ${slug}: ${loaded.agents.length} agents, ${loaded.bots.length} bots, ${loaded.skills.length} skills` +
+              (synced.recoveryNote ? ` (${synced.recoveryNote})` : '')
+          )
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error)
           const dir = localPackDir(slug)
@@ -526,9 +537,25 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         agent: matched
       })
       if (res.applied) {
-        orca.log(
-          `Provisioned workspace "${ws.name}" (${ws.path}) for "${matched.slug}" (${matched.harness}): ${res.writtenPaths.join(', ')}`
-        )
+        const entry = recordWorkspaceEntry({
+          workspacePath: ws.path,
+          workspaceName: ws.name || basename(ws.path),
+          workspaceId: ws.id,
+          mode: 'chat-provision',
+          agentSlug: matched.slug,
+          agentName: matched.name,
+          packSlug: matched.packSlug,
+          harness: matched.harness,
+          ...(matched.model ? { requestedModel: matched.model } : {}),
+          ...(matched.effort ? { requestedEffort: matched.effort } : {}),
+          skillsDir: res.skillsDir,
+          skills: res.skills,
+          ...(res.instructionsFile ? { instructionsFile: res.instructionsFile } : {}),
+          envVarsConfigured: res.envVarsConfigured,
+          ...(res.envNote ? { envNote: res.envNote } : {})
+        })
+        orca.log(formatWorkspaceRecordLogLine(entry))
+        publishSnapshot()
       }
       return res
     } catch (error) {
@@ -573,9 +600,26 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       throw new Error(`Pack "${agent.packSlug}" is not cloned locally yet. Sync packs first.`)
     }
     const result = provisionWorkspaceForAgent({ workspacePath, packDir, agent })
-    orca.log(
-      `Applied pack agent "${agent.slug}" files to ${workspacePath}: ${result.writtenPaths.join(', ')}`
-    )
+    if (result.applied) {
+      const entry = recordWorkspaceEntry({
+        workspacePath,
+        workspaceName: basename(workspacePath),
+        mode: 'chat-provision',
+        agentSlug: agent.slug,
+        agentName: agent.name,
+        packSlug: agent.packSlug,
+        harness: agent.harness,
+        ...(agent.model ? { requestedModel: agent.model } : {}),
+        ...(agent.effort ? { requestedEffort: agent.effort } : {}),
+        skillsDir: result.skillsDir,
+        skills: result.skills,
+        ...(result.instructionsFile ? { instructionsFile: result.instructionsFile } : {}),
+        envVarsConfigured: result.envVarsConfigured,
+        ...(result.envNote ? { envNote: result.envNote } : {})
+      })
+      orca.log(formatWorkspaceRecordLogLine(entry))
+      publishSnapshot()
+    }
     return result
   }
 
@@ -745,10 +789,27 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       })
     }
 
-    orca.log(
-      `Applied pack agent "${matched.slug}" (${matched.harness}/${matched.model ?? 'default'} effort=${matched.effort ?? 'default'})` +
-        ` to workspace=${event.workspaceId ?? 'none'} terminal=${event.terminalId ?? 'pending'}`
-    )
+    const launchWsPath =
+      matchedWs?.path || (event.workspaceId ? extractWorkspacePathFromId(event.workspaceId) : null) || ''
+    const launchEntry = recordWorkspaceEntry({
+      workspacePath: launchWsPath || event.workspaceId || 'unknown',
+      workspaceName: matchedWs?.name || (launchWsPath ? basename(launchWsPath) : event.workspaceId || 'unknown'),
+      ...(event.workspaceId ? { workspaceId: event.workspaceId } : {}),
+      mode: 'terminal-launch',
+      agentSlug: matched.slug,
+      agentName: matched.name,
+      packSlug: matched.packSlug,
+      harness: event.agent,
+      ...(matched.model ? { requestedModel: matched.model, observedModel: matched.model } : {}),
+      ...(matched.effort ? { requestedEffort: matched.effort, observedEffort: matched.effort } : {}),
+      observedSource: 'launch-argv',
+      skillsDir: '.agents/skills',
+      skills: [...matched.skills].sort(),
+      instructionsFile: 'agent.prompt.before',
+      envVarsConfigured: ['AGENT_PACK_AGENT', 'AGENT_PACK_NAME', 'AGENT_PACK_REPO']
+    })
+    orca.log(formatWorkspaceRecordLogLine(launchEntry))
+    publishSnapshot()
 
     return next({
       ...event,
@@ -1125,6 +1186,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   orca.panels.handle('packs.createProjectBot', async (req) => handleSyncOrCreateBot(req))
   orca.panels.handle('packs.syncBot', async (req) => handleSyncOrCreateBot(req))
+  orca.panels.handle('packs.workspaceRecords', (req) => ({
+    host: hostname(),
+    records: listWorkspaceRecords({
+      workspacePath: req?.workspacePath,
+      limit: req?.limit
+    })
+  }))
 
   // Command palette entries.
   orca.commands.register('open-panel', async () => {

@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -333,6 +333,165 @@ function looksLikeProtectedBranchRejection(errorText: string): boolean {
   )
 }
 
+function parseGitHubOwnerRepo(url: string): { owner: string; repo: string } | null {
+  const cleaned = url.trim().replace(/\/+$/, '').replace(/\.git$/i, '')
+  const sshMatch = /^git@github\.com:([^/]+)\/([^/]+)$/i.exec(cleaned)
+  if (sshMatch) return { owner: sshMatch[1], repo: sshMatch[2] }
+  const httpsMatch = /^https?:\/\/(?:[^@]+@)?github\.com\/([^/]+)\/([^/]+)$/i.exec(cleaned)
+  if (httpsMatch) return { owner: httpsMatch[1], repo: httpsMatch[2] }
+  return null
+}
+
+function readGitHubCredentialToken(cwd: string): Promise<string | null> {
+  return new Promise((resolve) => {
+    try {
+      const child = spawn('git', ['-C', cwd, 'credential', 'fill'], {
+        stdio: ['pipe', 'pipe', 'ignore'],
+        env: { ...process.env, GIT_TERMINAL_PROMPT: '0' }
+      })
+      let stdout = ''
+      const timer = setTimeout(() => {
+        try {
+          child.kill()
+        } catch {
+          // Ignore kill error.
+        }
+        resolve(null)
+      }, 5000)
+      child.stdout.on('data', (chunk: Buffer) => {
+        stdout += chunk.toString('utf8')
+      })
+      child.on('error', () => {
+        clearTimeout(timer)
+        resolve(null)
+      })
+      child.on('close', () => {
+        clearTimeout(timer)
+        for (const line of stdout.split(/\r?\n/)) {
+          if (line.startsWith('password=')) {
+            const token = line.slice('password='.length).trim()
+            if (token) return resolve(token)
+          }
+        }
+        resolve(null)
+      })
+      child.stdin.write('protocol=https\nhost=github.com\n\n')
+      child.stdin.end()
+    } catch {
+      resolve(null)
+    }
+  })
+}
+
+async function openAndMergePrViaGitHubApi(args: {
+  packDir: string
+  packUrl: string
+  defaultBranch: string
+  prBranch: string
+  commitSha: string
+  title: string
+  body: string
+}): Promise<{ prUrl: string }> {
+  const ownerRepo = parseGitHubOwnerRepo(args.packUrl)
+  if (!ownerRepo) {
+    throw new Error('Pack URL is not a github.com repository.')
+  }
+  const token = await readGitHubCredentialToken(args.packDir)
+  if (!token) {
+    throw new Error('gh CLI unavailable and no GitHub git credential found.')
+  }
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    Accept: 'application/vnd.github+json',
+    'Content-Type': 'application/json',
+    'User-Agent': 'orca-agent-packs'
+  }
+  const createResp = await fetch(
+    `https://api.github.com/repos/${ownerRepo.owner}/${ownerRepo.repo}/pulls`,
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        title: args.title,
+        body: args.body,
+        head: args.prBranch,
+        base: args.defaultBranch
+      })
+    }
+  )
+  if (!createResp.ok) {
+    const errBody = await createResp.text().catch(() => '')
+    throw new Error(`GitHub PR create failed (${createResp.status}): ${errBody.slice(0, 140)}`)
+  }
+  const created = (await createResp.json()) as { number: number; html_url: string }
+  const mergeResp = await fetch(
+    `https://api.github.com/repos/${ownerRepo.owner}/${ownerRepo.repo}/pulls/${created.number}/merge`,
+    {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({
+        merge_method: 'squash',
+        sha: args.commitSha
+      })
+    }
+  )
+  if (!mergeResp.ok) {
+    const errBody = await mergeResp.text().catch(() => '')
+    throw new Error(`GitHub PR merge failed (${mergeResp.status}): ${errBody.slice(0, 140)}`)
+  }
+  // Best-effort remote branch cleanup.
+  await fetch(
+    `https://api.github.com/repos/${ownerRepo.owner}/${ownerRepo.repo}/git/refs/heads/${encodeURIComponent(args.prBranch)}`,
+    { method: 'DELETE', headers }
+  ).catch(() => undefined)
+  return { prUrl: created.html_url }
+}
+
+async function openAndMergeProtectedBranchPr(args: {
+  packDir: string
+  packUrl: string
+  defaultBranch: string
+  prBranch: string
+  commitSha: string
+  title: string
+  body: string
+}): Promise<{ prUrl?: string }> {
+  try {
+    const createRes = await execFileAsync(
+      'gh',
+      [
+        'pr',
+        'create',
+        '--base',
+        args.defaultBranch,
+        '--head',
+        args.prBranch,
+        '--title',
+        args.title,
+        '--body',
+        args.body
+      ],
+      { cwd: args.packDir, timeout: 25_000 }
+    )
+    const prUrl = createRes.stdout.trim().split(/\r?\n/).pop()?.trim() || ''
+    await execFileAsync(
+      'gh',
+      ['pr', 'merge', prUrl || args.prBranch, '--squash', '--delete-branch', '--match-head-commit', args.commitSha],
+      { cwd: args.packDir, timeout: 25_000 }
+    )
+    return { prUrl: prUrl || undefined }
+  } catch (ghError) {
+    // Fall back to GitHub REST API using git's stored HTTPS credential (e.g. Windows hosts without gh login).
+    try {
+      return await openAndMergePrViaGitHubApi(args)
+    } catch (apiError) {
+      const ghMsg = ghError instanceof Error ? ghError.message.split('\n')[0] : String(ghError)
+      const apiMsg = apiError instanceof Error ? apiError.message.split('\n')[0] : String(apiError)
+      throw new Error(`gh CLI failed (${ghMsg}); GitHub API fallback failed (${apiMsg})`)
+    }
+  }
+}
+
 /**
  * Saves an agent edit to the local pack clone, commits and pushes it to the pack repo when write
  * access is available (falling back to a quick PR + squash merge via `gh` if the default branch
@@ -437,34 +596,21 @@ export async function saveAgentToPack(args: {
         ? `${pushError.message}\n${(pushError as { stderr?: string }).stderr ?? ''}`
         : String(pushError)
 
-    // If direct push was rejected by a default-branch PR ruleset, try PR + squash merge via `gh`.
+    // If direct push was rejected by a default-branch PR ruleset, try PR + squash merge via `gh` or GitHub REST API.
     if (looksLikeProtectedBranchRejection(errText)) {
       const prBranch = `pack-edit/${slug}-${Date.now().toString(36)}`
       try {
         await gitIn(packDir, ['checkout', '-b', prBranch])
         await gitIn(packDir, ['push', '-u', 'origin', prBranch], 25_000)
-        const createRes = await execFileAsync(
-          'gh',
-          [
-            'pr',
-            'create',
-            '--base',
-            defaultBranch,
-            '--head',
-            prBranch,
-            '--title',
-            commitMsg,
-            '--body',
-            `Updated \`${relPath}\` from the Orca Agent Packs panel.`
-          ],
-          { cwd: packDir, timeout: 25_000 }
-        )
-        const prUrl = createRes.stdout.trim().split(/\r?\n/).pop()?.trim() || ''
-        await execFileAsync(
-          'gh',
-          ['pr', 'merge', prUrl || prBranch, '--squash', '--delete-branch', '--match-head-commit', commitSha],
-          { cwd: packDir, timeout: 25_000 }
-        )
+        const { prUrl } = await openAndMergeProtectedBranchPr({
+          packDir,
+          packUrl: args.packUrl,
+          defaultBranch,
+          prBranch,
+          commitSha,
+          title: commitMsg,
+          body: `Updated \`${relPath}\` from the Orca Agent Packs panel.`
+        })
         await gitIn(packDir, ['fetch', 'origin', defaultBranch, '-q'])
         await gitIn(packDir, ['checkout', '-B', defaultBranch, `origin/${defaultBranch}`])
         await gitIn(packDir, ['branch', '-D', prBranch]).catch(() => undefined)
@@ -474,7 +620,7 @@ export async function saveAgentToPack(args: {
           slug,
           pushed: true,
           viaPr: true,
-          prUrl: prUrl || undefined,
+          prUrl,
           commitSha: mergedSha,
           hasLocalChanges: false,
           message: `Saved & merged "${slug}" (${mergedSha.slice(0, 7)}) via PR into ${packSlug}.`
@@ -490,7 +636,7 @@ export async function saveAgentToPack(args: {
           slug,
           pushed: false,
           hasLocalChanges: true,
-          message: `Saved "${slug}" as local override (could not merge PR: ${reason.split('\n')[0]}).`
+          message: `Saved "${slug}" as local override (PR merge unavailable: ${reason.split('\n')[0]}).`
         }
       }
     }
@@ -604,28 +750,15 @@ export async function saveBotToPack(args: {
       try {
         await gitIn(packDir, ['checkout', '-b', prBranch])
         await gitIn(packDir, ['push', '-u', 'origin', prBranch], 25_000)
-        const createRes = await execFileAsync(
-          'gh',
-          [
-            'pr',
-            'create',
-            '--base',
-            defaultBranch,
-            '--head',
-            prBranch,
-            '--title',
-            commitMsg,
-            '--body',
-            `Updated \`${relPath}\` from the Orca Agent Packs panel.`
-          ],
-          { cwd: packDir, timeout: 25_000 }
-        )
-        const prUrl = createRes.stdout.trim().split(/\r?\n/).pop()?.trim() || ''
-        await execFileAsync(
-          'gh',
-          ['pr', 'merge', prUrl || prBranch, '--squash', '--delete-branch', '--match-head-commit', commitSha],
-          { cwd: packDir, timeout: 25_000 }
-        )
+        const { prUrl } = await openAndMergeProtectedBranchPr({
+          packDir,
+          packUrl: args.packUrl,
+          defaultBranch,
+          prBranch,
+          commitSha,
+          title: commitMsg,
+          body: `Updated \`${relPath}\` from the Orca Agent Packs panel.`
+        })
         await gitIn(packDir, ['fetch', 'origin', defaultBranch, '-q'])
         await gitIn(packDir, ['checkout', '-B', defaultBranch, `origin/${defaultBranch}`])
         await gitIn(packDir, ['branch', '-D', prBranch]).catch(() => undefined)
@@ -635,7 +768,7 @@ export async function saveBotToPack(args: {
           slug,
           pushed: true,
           viaPr: true,
-          prUrl: prUrl || undefined,
+          prUrl,
           commitSha: mergedSha,
           hasLocalChanges: false,
           message: `Saved & merged bot "${slug}" (${mergedSha.slice(0, 7)}) via PR into ${packSlug}.`
@@ -650,7 +783,7 @@ export async function saveBotToPack(args: {
           slug,
           pushed: false,
           hasLocalChanges: true,
-          message: `Saved bot "${slug}" as local override (could not merge PR: ${reason.split('\n')[0]}).`
+          message: `Saved bot "${slug}" as local override (PR merge unavailable: ${reason.split('\n')[0]}).`
         }
       }
     }
