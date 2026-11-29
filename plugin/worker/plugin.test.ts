@@ -1812,9 +1812,14 @@ Captain for {{project}} ({{repoPath}}), up to {{maxParallelWorkers}} workers.
 
 test('fresh user gets bundled starter pack, Pack Bot onboarding works, and legacy Shipwright migrates cleanly', async () => {
   const tmpHome = mkdtempSync(join(tmpdir(), 'orca-onboarding-test-'))
-  const prevEnv = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE }
+  const prevEnv = {
+    HOME: process.env.HOME,
+    USERPROFILE: process.env.USERPROFILE,
+    ORCA_AGENT_PACKS_SKIP_BOT_CLI: process.env.ORCA_AGENT_PACKS_SKIP_BOT_CLI
+  }
   process.env.HOME = tmpHome
   process.env.USERPROFILE = tmpHome
+  process.env.ORCA_AGENT_PACKS_SKIP_BOT_CLI = '1'
   try {
     // Starter pack on disk must pass validation and have zero JJ-specific hardcoding.
     const starterDir = resolveStarterPackDir()
@@ -1906,6 +1911,92 @@ test('fresh user gets bundled starter pack, Pack Bot onboarding works, and legac
   } finally {
     process.env.HOME = prevEnv.HOME
     process.env.USERPROFILE = prevEnv.USERPROFILE
+    if (prevEnv.ORCA_AGENT_PACKS_SKIP_BOT_CLI === undefined) {
+      delete process.env.ORCA_AGENT_PACKS_SKIP_BOT_CLI
+    } else {
+      process.env.ORCA_AGENT_PACKS_SKIP_BOT_CLI = prevEnv.ORCA_AGENT_PACKS_SKIP_BOT_CLI
+    }
+    rmSync(tmpHome, { recursive: true, force: true })
+  }
+})
+
+test('onboarding stays hidden when Pack Bot exists on a paired host or sticky completed flag is set', async () => {
+  const tmpHome = mkdtempSync(join(tmpdir(), 'orca-remote-onboarding-'))
+  const prevEnv = {
+    HOME: process.env.HOME,
+    USERPROFILE: process.env.USERPROFILE,
+    ORCA_AGENT_PACKS_BOT_LIST_JSON: process.env.ORCA_AGENT_PACKS_BOT_LIST_JSON,
+    ORCA_AGENT_PACKS_SKIP_BOT_CLI: process.env.ORCA_AGENT_PACKS_SKIP_BOT_CLI
+  }
+  process.env.HOME = tmpHome
+  process.env.USERPROFILE = tmpHome
+  delete process.env.ORCA_AGENT_PACKS_SKIP_BOT_CLI
+  try {
+    // 1. Paired host (studio-01) has Pack Bot; this machine has zero local bots.
+    process.env.ORCA_AGENT_PACKS_BOT_LIST_JSON = JSON.stringify({
+      ok: true,
+      result: {
+        bots: [
+          {
+            id: 'bot-pack-remote',
+            name: 'Pack Bot',
+            agent: 'claude',
+            specialty: 'You are **Pack Bot**, an Orca bot whose only job is to set up Captains.',
+            server: { name: 'studio-01', on: 'studio-01' }
+          }
+        ]
+      }
+    })
+    const host = mockHost({
+      settings: { packUrls: '' },
+      results: { 'workspace.list': { workspaces: [], truncated: false } }
+    })
+    const worker = await mountWorker(main, { host })
+    const snap = (await worker.request('packs.state', {})) as {
+      packBotOnboarding: {
+        installed: boolean
+        installedBot?: { name: string; linkedHost?: string }
+      }
+    }
+    assert.equal(snap.packBotOnboarding.installed, true)
+    assert.equal(snap.packBotOnboarding.installedBot?.name, 'Pack Bot')
+    assert.equal(snap.packBotOnboarding.installedBot?.linkedHost, 'studio-01')
+    await worker.deactivate()
+
+    // 2. Paired host temporarily unreachable (empty bot list): sticky completed flag persisted on host keeps onboarding hidden across restarts.
+    process.env.ORCA_AGENT_PACKS_BOT_LIST_JSON = JSON.stringify({ ok: true, result: { bots: [] } })
+    const workerSticky = await mountWorker(main, { host })
+    const snapSticky = (await workerSticky.request('packs.state', {})) as {
+      packBotOnboarding: { installed: boolean }
+    }
+    assert.equal(snapSticky.packBotOnboarding.installed, true)
+    await workerSticky.deactivate()
+
+    // 3. Brand-new isolated user (empty bot list, no local bots, no sticky flag) still sees onboarding prompt.
+    const hostFresh = mockHost({
+      settings: { packUrls: '' },
+      results: { 'workspace.list': { workspaces: [], truncated: false } }
+    })
+    const workerFresh = await mountWorker(main, { host: hostFresh })
+    const snapFresh = (await workerFresh.request('packs.state', {})) as {
+      packBotOnboarding: { installed: boolean; dismissed: boolean }
+    }
+    assert.equal(snapFresh.packBotOnboarding.installed, false)
+    assert.equal(snapFresh.packBotOnboarding.dismissed, false)
+    await workerFresh.deactivate()
+  } finally {
+    process.env.HOME = prevEnv.HOME
+    process.env.USERPROFILE = prevEnv.USERPROFILE
+    if (prevEnv.ORCA_AGENT_PACKS_BOT_LIST_JSON === undefined) {
+      delete process.env.ORCA_AGENT_PACKS_BOT_LIST_JSON
+    } else {
+      process.env.ORCA_AGENT_PACKS_BOT_LIST_JSON = prevEnv.ORCA_AGENT_PACKS_BOT_LIST_JSON
+    }
+    if (prevEnv.ORCA_AGENT_PACKS_SKIP_BOT_CLI === undefined) {
+      delete process.env.ORCA_AGENT_PACKS_SKIP_BOT_CLI
+    } else {
+      process.env.ORCA_AGENT_PACKS_SKIP_BOT_CLI = prevEnv.ORCA_AGENT_PACKS_SKIP_BOT_CLI
+    }
     rmSync(tmpHome, { recursive: true, force: true })
   }
 })

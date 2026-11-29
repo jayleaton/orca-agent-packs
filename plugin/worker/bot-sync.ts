@@ -514,6 +514,33 @@ export function suggestedProjectBotName(bot: PackBot, projectName?: string): str
 export const PACK_BOT_SLUG = 'pack-bot'
 const PACK_BOT_ALIASES = new Set(['pack-bot', 'shipwright'])
 
+export interface ReachableOrcaBot {
+  id: string
+  name: string
+  agent?: string
+  paused?: boolean
+  specialty?: string | null
+  server?: {
+    name?: string | null
+    on?: string | null
+  } | null
+}
+
+function specialtyLooksLikePackBot(specialty: string | null | undefined): boolean {
+  if (!specialty) return false
+  return (
+    /\byou are\s+\*{0,2}(?:pack\s*bot|shipwright)\*{0,2}\b/i.test(specialty) ||
+    /orca-agent-packs:bot=(?:pack-bot|shipwright)\b/i.test(specialty)
+  )
+}
+
+export function isPackBotReachableEntry(bot: ReachableOrcaBot): boolean {
+  const nameSlug = slugify(bot.name)
+  if (PACK_BOT_ALIASES.has(nameSlug)) return true
+  if (specialtyLooksLikePackBot(bot.specialty)) return true
+  return false
+}
+
 export function findInstalledPackBot(
   installed: readonly InstalledOrcaBotSummary[]
 ): InstalledOrcaBotSummary | null {
@@ -521,8 +548,31 @@ export function findInstalledPackBot(
     installed.find((b) => b.syncedBotSlug && PACK_BOT_ALIASES.has(b.syncedBotSlug.toLowerCase())) ??
     installed.find((b) => PACK_BOT_ALIASES.has(slugify(b.folder))) ??
     installed.find((b) => PACK_BOT_ALIASES.has(slugify(b.name))) ??
+    installed.find((b) => specialtyLooksLikePackBot(b.soulPreview)) ??
     null
   )
+}
+
+export function findReachablePackBot(
+  installed: readonly InstalledOrcaBotSummary[],
+  reachable: readonly ReachableOrcaBot[]
+): InstalledOrcaBotSummary | null {
+  const localMatch = findInstalledPackBot(installed)
+  if (localMatch) return localMatch
+  const remoteMatch = reachable.find((b) => isPackBotReachableEntry(b))
+  if (!remoteMatch) return null
+  const serverName = (remoteMatch.server?.name || remoteMatch.server?.on || '').trim() || undefined
+  const preview = (remoteMatch.specialty ?? '').replace(/\s+/g, ' ').trim()
+  return {
+    id: remoteMatch.id,
+    name: remoteMatch.name,
+    folder: slugify(remoteMatch.name) || PACK_BOT_SLUG,
+    folderPath: serverName ? `${serverName} (paired)` : '',
+    agent: remoteMatch.agent || 'claude',
+    soulPreview: preview.length > 140 ? `${preview.slice(0, 137)}...` : preview,
+    syncedBotSlug: PACK_BOT_SLUG,
+    ...(serverName ? { linkedHost: serverName } : {})
+  }
 }
 
 export function findMatchingInstalledBot(
