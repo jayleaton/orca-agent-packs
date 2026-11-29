@@ -1222,13 +1222,13 @@ export async function collectFleetSnapshot(options: CollectFleetOptions): Promis
       for (const { entry: w, sourceEnv, resolvedEnv } of workersWithSource) {
         if (sourceEnv.toLowerCase() !== botEnv.toLowerCase()) continue
         if (linkedDispatchIds.has(w.dispatchId)) continue
-        const isRetainedOrActive =
+        const isLive =
           w.terminalState === 'active' ||
-          w.terminalState === 'retained' ||
           w.liveness === 'live' ||
           w.state === 'running' ||
           w.state === 'working'
-        if (!isRetainedOrActive) continue
+        const isRetained = w.terminalState === 'retained'
+        if (!isLive && !isRetained) continue
         const show = workerShowByDispatch.get(w.dispatchId)
         const envName = resolvedEnv
         const hostDisplay = envName === 'local' ? localHostName : envName
@@ -1243,6 +1243,8 @@ export async function collectFleetSnapshot(options: CollectFleetOptions): Promis
           wsByNameHost.get(`${envName === 'local' ? 'local' : 'remote'}:${worktreeName.toLowerCase()}`) ??
           wsByNameHost.get(`any:${worktreeName.toLowerCase()}`)
         const psEntry = lookupPs(matchedWs?.id ?? rawWsId, worktreeName, envName)
+        // Skip exited prior-owner retained dispatches whose worktree has already been removed.
+        if (!isLive && w.liveness === 'exited' && !matchedWs && !psEntry) continue
         const inferredAgent = inferAgentSlugFromName(worktreeName, options.agents)
         const rec = lookupRecord(worktreeName, matchedWs?.path ?? wsPath, hostDisplay)
         const agentSlug = rec?.agentSlug ?? inferredAgent.slug
