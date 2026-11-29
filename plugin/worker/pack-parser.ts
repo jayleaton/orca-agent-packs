@@ -16,6 +16,7 @@ export interface PackAgent {
   instructions: string
   packSlug: string
   packUrl: string
+  hasLocalChanges?: boolean
 }
 
 export interface LoadedPack {
@@ -24,6 +25,7 @@ export interface LoadedPack {
   dir: string
   agents: PackAgent[]
   skills: string[]
+  hasLocalChanges?: boolean
 }
 
 export function slugify(value: string): string {

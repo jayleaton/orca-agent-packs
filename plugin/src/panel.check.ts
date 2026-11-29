@@ -23,7 +23,9 @@ export default defineCheck({
             url: 'https://github.com/jayleaton/agent-pack.git',
             status: 'ready',
             agentCount: 2,
-            skillCount: 11
+            skillCount: 3,
+            skills: ['diagnose', 'github-git', 'principle-prove-it-works'],
+            hasLocalChanges: true
           }
         ],
         agents: [
@@ -36,10 +38,13 @@ export default defineCheck({
             effort: 'high',
             fallbacks: [],
             skills: ['principle-prove-it-works', 'diagnose', 'github-git'],
+            mcp: {},
             mcpServers: [],
             packSlug: 'jayleaton-agent-pack',
             packUrl: 'https://github.com/jayleaton/agent-pack.git',
-            instructionsPreview: 'Senior software architect & engineer. Work with full autonomy.'
+            instructions: 'Senior software architect & engineer. Work with full autonomy.',
+            instructionsPreview: 'Senior software architect & engineer. Work with full autonomy.',
+            hasLocalChanges: false
           },
           {
             slug: 'doug',
@@ -50,10 +55,13 @@ export default defineCheck({
             effort: 'medium',
             fallbacks: [],
             skills: ['principle-prove-it-works', 'diagnose'],
+            mcp: { docs: { command: 'npx', args: ['-y', '@example/docs-mcp'] } },
             mcpServers: ['docs'],
             packSlug: 'jayleaton-agent-pack',
             packUrl: 'https://github.com/jayleaton/agent-pack.git',
-            instructionsPreview: 'Senior software architect & engineer.'
+            instructions: 'Senior software architect & engineer.',
+            instructionsPreview: 'Senior software architect & engineer.',
+            hasLocalChanges: true
           }
         ],
         syncing: false,
