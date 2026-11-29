@@ -26,6 +26,30 @@ An Orca plugin that lets you define portable named agents (harness, model, effor
    - From the **Agent Packs** sidebar panel: click **Run \<agent\> here**
    - From the **Command Palette**: run **Launch agent from pack…**
 
+## Packs as Templates: Sharing, Installing & Updates
+
+### How to share a pack
+Create a Git repository with any combination of:
+- `agents/<slug>/agent.md` — YAML frontmatter (`name`, `description`, `harness`, `model`, `effort`, `skills`, `mcp`) + markdown instructions body
+- `bots/<slug>/bot.md` — YAML frontmatter (`name`, `harness`, `model`, `effort`, `maxParallelWorkers`, `skills`, `automations`) + `SOUL.md` body
+- `skills/<slug>/SKILL.md` — Reusable skills referenced by agents and bots
+
+Share the repository URL (or `owner/repo` shorthand). See `examples/pack/` for a starter template.
+
+### How to install a pack & "Make it mine"
+1. Open the **Agent Packs** sidebar panel → **Packs** tab and add the pack's Git URL.
+2. Each pack has one of two roles:
+   - **My pack** (a repo you can push to): the single source of truth synced across all of your devices. Every edit to an agent, bot, or skill commits and pushes straight to this repo (directly, or via PR + auto-merge on protected branches using `gh` or your GitHub git credential). If you are offline, the edit is queued as **pending sync** and retried automatically on the next sync or launch.
+   - **Upstream template** (a read-only pack you can't push to): click **Make it mine** to create a private copy under your GitHub account, record the upstream URL in `.orca-pack.json`, and switch your devices to sync from your private copy.
+
+### How multi-device sync & upstream updates work
+- **Automatic sync across devices:** Every Orca host syncs your pack on plugin start, when the panel opens, before agent launches, and every 2 minutes in the background. The **Packs** tab displays each pack's last sync time and current commit SHA so you can confirm all devices match.
+- **Upstream update policy (per pack, stored in `.orca-pack.json`):**
+  - `notify` *(default)* — shows **"N upstream update(s) available"** with per-file diffs and **Accept** / **Skip** buttons.
+  - `auto` — merges unpinned, non-conflicting upstream updates automatically on sync and pushes them to your pack.
+  - `off` — ignores upstream changes.
+- **Keep mine pins & conflict safety:** Pin any agent or bot (**Keep mine**) to exclude it from upstream merges. If both you and upstream modified the same file with a conflict, the plugin never overwrites your change — it highlights the conflict in the panel so you can explicitly choose **Keep mine** or **Use upstream**.
+
 ## Chat UI vs Terminal Mode Notes
 
 - **`AGENT_PACK_AGENT` / `AGENT_PACK_NAME` / `AGENT_PACK_REPO`:** Set for every harness in Terminal mode (via `agent.launch.before`), for Claude Code in Chat UI mode (via `.claude/settings.local.json` `env`), and for Codex in Chat UI mode (via `.codex/config.toml` `[shell_environment_policy.set]`). Antigravity and OpenCode do not read arbitrary shell env vars from workspace config files in Chat UI mode, so for those harnesses verify pack application via the plugin's per-workspace record.

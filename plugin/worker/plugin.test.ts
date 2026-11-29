@@ -9,13 +9,24 @@ import { loadPackFromDir, parseAgentMarkdown, parseBotMarkdown } from './pack-pa
 import { packSlugFromUrl, parsePackUrls, syncPackGitRepo } from './pack-sync'
 import { buildPackLaunchCommand } from './shell-builder'
 import {
+  listPendingOverrides,
   loadPackWithOverrides,
   removeLocalAgentOverride,
+  retryPendingOverrides,
   saveAgentToPack,
   saveBotToPack,
+  saveSkillToPack,
   serializeAgentMarkdown,
   serializeBotMarkdown
 } from './pack-writer'
+import {
+  applyUpstreamUpdates,
+  checkUpstreamUpdates,
+  makePackMine,
+  readPackMeta,
+  savePackMeta,
+  skipUpstreamUpdates
+} from './pack-upstream'
 import {
   findMatchingInstalledBot,
   listInstalledOrcaBots,
@@ -797,6 +808,295 @@ test('parses, serializes, saves, and syncs pack bots into Orca bot home folders'
     const loaded = loadPackWithOverrides(packDir, 'demo-pack', 'https://example.invalid/pack.git', homeDir)
     assert.equal(loaded.bots.length, 1)
     assert.equal(loaded.bots[0]?.hasLocalChanges, true)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('makePackMine, notify/auto upstream updates, Keep-mine pins, Skip, and conflict protection', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'orca-agent-packs-upstream-'))
+  try {
+    const upstreamBare = join(root, 'upstream.git')
+    const upstreamWork = join(root, 'upstream-work')
+    const mineBare = join(root, 'mine.git')
+    const homeDir = join(root, 'home')
+    mkdirSync(upstreamBare, { recursive: true })
+    mkdirSync(mineBare, { recursive: true })
+    mkdirSync(homeDir, { recursive: true })
+    execFileSync('git', ['init', '--bare', '-q', upstreamBare])
+    execFileSync('git', ['init', '--bare', '-q', mineBare])
+    execFileSync('git', ['clone', '-q', upstreamBare, upstreamWork])
+    execFileSync('git', ['-C', upstreamWork, 'config', 'user.name', 'Template Author'])
+    execFileSync('git', ['-C', upstreamWork, 'config', 'user.email', 'author@example.com'])
+    mkdirSync(join(upstreamWork, 'agents', 'cody'), { recursive: true })
+    mkdirSync(join(upstreamWork, 'agents', 'doug'), { recursive: true })
+    mkdirSync(join(upstreamWork, 'skills', 'diagnose'), { recursive: true })
+    writeFileSync(
+      join(upstreamWork, 'agents', 'cody', 'agent.md'),
+      '---\nname: "Cody"\nharness: antigravity\nmodel: "gemini-4-neon"\neffort: high\n---\n\nInitial Cody.\n'
+    )
+    writeFileSync(
+      join(upstreamWork, 'agents', 'doug', 'agent.md'),
+      '---\nname: "Doug"\nharness: claude\nmodel: "claude-opus-5-5"\neffort: medium\n---\n\nInitial Doug.\n'
+    )
+    writeFileSync(join(upstreamWork, 'skills', 'diagnose', 'SKILL.md'), '---\nname: diagnose\n---\nV1.\n')
+    execFileSync('git', ['-C', upstreamWork, 'add', '.'])
+    execFileSync('git', ['-C', upstreamWork, 'commit', '-q', '-m', 'init template'])
+    execFileSync('git', ['-C', upstreamWork, 'branch', '-M', 'main'])
+    execFileSync('git', ['-C', upstreamWork, 'push', '-q', '-u', 'origin', 'main'])
+    execFileSync('git', ['--git-dir', upstreamBare, 'symbolic-ref', 'HEAD', 'refs/heads/main'])
+
+    // Initial install of upstream template.
+    const installedUpstream = await syncPackGitRepo(upstreamBare, { home: homeDir })
+
+    // "Make it mine" creates user's own private repo and initializes .orca-pack.json.
+    const made = await makePackMine({
+      packDir: installedUpstream.dir,
+      packSlug: installedUpstream.slug,
+      upstreamUrl: upstreamBare,
+      home: homeDir,
+      createRepoFn: async () => ({
+        owner: 'jayleaton',
+        repo: 'my-template-copy',
+        cloneUrl: mineBare,
+        htmlUrl: 'https://github.com/jayleaton/my-template-copy'
+      })
+    })
+    assert.equal(made.newUrl, mineBare)
+    const meta0 = readPackMeta(made.newPackDir, made.newPackSlug, homeDir)
+    assert.equal(meta0.upstreamUrl, upstreamBare)
+    assert.equal(meta0.updatePolicy, 'notify')
+    assert.ok(meta0.lastUpstreamSha)
+
+    // Pin cody ("Keep mine") so upstream updates skip cody.
+    await savePackMeta({
+      packDir: made.newPackDir,
+      packSlug: made.newPackSlug,
+      packUrl: mineBare,
+      patch: { pinnedAgents: ['cody'] },
+      home: homeDir
+    })
+
+    // Upstream advances: modifies cody (pinned), doug (unpinned), and adds a new skill.
+    writeFileSync(
+      join(upstreamWork, 'agents', 'cody', 'agent.md'),
+      '---\nname: "Cody"\nharness: antigravity\nmodel: "gemini-4-neon"\neffort: xhigh\n---\n\nUpstream Cody v2.\n'
+    )
+    writeFileSync(
+      join(upstreamWork, 'agents', 'doug', 'agent.md'),
+      '---\nname: "Doug"\nharness: claude\nmodel: "claude-opus-5-5"\neffort: high\n---\n\nUpstream Doug v2.\n'
+    )
+    mkdirSync(join(upstreamWork, 'skills', 'upstream-skill'), { recursive: true })
+    writeFileSync(
+      join(upstreamWork, 'skills', 'upstream-skill', 'SKILL.md'),
+      '---\nname: upstream-skill\n---\nNew skill from upstream.\n'
+    )
+    execFileSync('git', ['-C', upstreamWork, 'add', '.'])
+    execFileSync('git', ['-C', upstreamWork, 'commit', '-q', '-m', 'upstream v2'])
+    execFileSync('git', ['-C', upstreamWork, 'push', '-q', 'origin', 'main'])
+
+    // In notify mode, updates are detected with diffs and pin flags without auto-merging.
+    const checked = await checkUpstreamUpdates({
+      packDir: made.newPackDir,
+      packSlug: made.newPackSlug,
+      packUrl: mineBare,
+      home: homeDir
+    })
+    assert.equal(checked.skipped, false)
+    assert.equal(checked.updates.length, 3)
+    const codyUp = checked.updates.find((u) => u.path === 'agents/cody/agent.md')
+    const dougUp = checked.updates.find((u) => u.path === 'agents/doug/agent.md')
+    assert.equal(codyUp?.pinned, true)
+    assert.equal(dougUp?.pinned, false)
+    assert.equal(dougUp?.hasConflict, false)
+    assert.ok(dougUp?.diff.includes('Upstream Doug v2.'))
+
+    // Skip marks the upstream SHA as skipped.
+    await skipUpstreamUpdates({
+      packDir: made.newPackDir,
+      packSlug: made.newPackSlug,
+      packUrl: mineBare,
+      home: homeDir
+    })
+    const afterSkip = await checkUpstreamUpdates({
+      packDir: made.newPackDir,
+      packSlug: made.newPackSlug,
+      packUrl: mineBare,
+      home: homeDir
+    })
+    assert.equal(afterSkip.skipped, true)
+
+    // Accept merges unpinned files (doug + upstream-skill) and skips pinned cody.
+    const accepted = await applyUpstreamUpdates({
+      packDir: made.newPackDir,
+      packSlug: made.newPackSlug,
+      packUrl: mineBare,
+      home: homeDir
+    })
+    assert.equal(accepted.pushed, true)
+    assert.ok(accepted.appliedPaths.includes('agents/doug/agent.md'))
+    assert.ok(accepted.appliedPaths.includes('skills/upstream-skill/SKILL.md'))
+    assert.deepEqual(accepted.skippedPinned, ['agents/cody/agent.md'])
+    assert.ok(readFileSync(join(made.newPackDir, 'agents', 'cody', 'agent.md'), 'utf8').includes('Initial Cody.'))
+    assert.ok(readFileSync(join(made.newPackDir, 'agents', 'doug', 'agent.md'), 'utf8').includes('Upstream Doug v2.'))
+    assert.ok(existsSync(join(made.newPackDir, 'skills', 'upstream-skill', 'SKILL.md')))
+
+    // Conflict protection: user edits doug AND upstream edits the same line -> never overwritten automatically.
+    await saveAgentToPack({
+      packDir: made.newPackDir,
+      packSlug: made.newPackSlug,
+      packUrl: mineBare,
+      home: homeDir,
+      originalSlug: 'doug',
+      input: {
+        slug: 'doug',
+        name: 'Doug',
+        description: '',
+        harness: 'claude',
+        model: 'claude-opus-5-5',
+        effort: 'low',
+        skills: [],
+        mcp: {},
+        instructions: 'My custom Doug line.'
+      }
+    })
+    writeFileSync(
+      join(upstreamWork, 'agents', 'doug', 'agent.md'),
+      '---\nname: "Doug"\nharness: claude\nmodel: "claude-opus-5-5"\neffort: xhigh\n---\n\nUpstream conflicting Doug line.\n'
+    )
+    execFileSync('git', ['-C', upstreamWork, 'add', '.'])
+    execFileSync('git', ['-C', upstreamWork, 'commit', '-q', '-m', 'upstream conflict'])
+    execFileSync('git', ['-C', upstreamWork, 'push', '-q', 'origin', 'main'])
+
+    const conflictCheck = await checkUpstreamUpdates({
+      packDir: made.newPackDir,
+      packSlug: made.newPackSlug,
+      packUrl: mineBare,
+      home: homeDir
+    })
+    const conflictDoug = conflictCheck.updates.find((u) => u.path === 'agents/doug/agent.md')
+    assert.equal(conflictDoug?.hasConflict, true)
+
+    const defaultAccept = await applyUpstreamUpdates({
+      packDir: made.newPackDir,
+      packSlug: made.newPackSlug,
+      packUrl: mineBare,
+      home: homeDir
+    })
+    assert.deepEqual(defaultAccept.conflictsRemaining, ['agents/doug/agent.md'])
+    assert.ok(readFileSync(join(made.newPackDir, 'agents', 'doug', 'agent.md'), 'utf8').includes('My custom Doug line.'))
+
+    // Explicit resolution ("use-upstream") resolves the conflict cleanly.
+    const resolved = await applyUpstreamUpdates({
+      packDir: made.newPackDir,
+      packSlug: made.newPackSlug,
+      packUrl: mineBare,
+      paths: ['agents/doug/agent.md'],
+      conflictResolution: 'use-upstream',
+      home: homeDir
+    })
+    assert.equal(resolved.pushed, true)
+    assert.equal(resolved.conflictsRemaining.length, 0)
+    assert.ok(readFileSync(join(made.newPackDir, 'agents', 'doug', 'agent.md'), 'utf8').includes('Upstream conflicting Doug line.'))
+
+    // Auto mode merges non-conflicting upstream updates automatically on check/sync.
+    await savePackMeta({
+      packDir: made.newPackDir,
+      packSlug: made.newPackSlug,
+      packUrl: mineBare,
+      patch: { updatePolicy: 'auto' },
+      home: homeDir
+    })
+    writeFileSync(join(upstreamWork, 'skills', 'diagnose', 'SKILL.md'), '---\nname: diagnose\n---\nV2 auto.\n')
+    execFileSync('git', ['-C', upstreamWork, 'add', '.'])
+    execFileSync('git', ['-C', upstreamWork, 'commit', '-q', '-m', 'upstream auto skill'])
+    execFileSync('git', ['-C', upstreamWork, 'push', '-q', 'origin', 'main'])
+
+    const autoCheck = await checkUpstreamUpdates({
+      packDir: made.newPackDir,
+      packSlug: made.newPackSlug,
+      packUrl: mineBare,
+      home: homeDir
+    })
+    assert.ok(autoCheck.autoAppliedPaths?.includes('skills/diagnose/SKILL.md'))
+    assert.ok(readFileSync(join(made.newPackDir, 'skills', 'diagnose', 'SKILL.md'), 'utf8').includes('V2 auto.'))
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('queues offline agent and skill edits as pending sync and retries automatically when back online', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'orca-agent-packs-pending-'))
+  try {
+    const bareRemote = join(root, 'remote.git')
+    const cloneDir = join(root, 'clone')
+    const homeDir = join(root, 'home')
+    mkdirSync(bareRemote, { recursive: true })
+    mkdirSync(homeDir, { recursive: true })
+    execFileSync('git', ['init', '--bare', '-q', bareRemote])
+    execFileSync('git', ['clone', '-q', bareRemote, cloneDir])
+    execFileSync('git', ['-C', cloneDir, 'config', 'user.name', 'Test User'])
+    execFileSync('git', ['-C', cloneDir, 'config', 'user.email', 'test@example.com'])
+    writeFileSync(join(cloneDir, 'README.md'), '# Pack\n')
+    execFileSync('git', ['-C', cloneDir, 'add', 'README.md'])
+    execFileSync('git', ['-C', cloneDir, 'commit', '-q', '-m', 'init'])
+    execFileSync('git', ['-C', cloneDir, 'branch', '-M', 'main'])
+    execFileSync('git', ['-C', cloneDir, 'push', '-q', '-u', 'origin', 'main'])
+
+    // Simulate offline remote: agent & skill saves queue as pending sync.
+    execFileSync('git', ['-C', cloneDir, 'remote', 'set-url', 'origin', join(root, 'offline.git')])
+    const agentRes = await saveAgentToPack({
+      packDir: cloneDir,
+      packSlug: 'my-pack',
+      packUrl: bareRemote,
+      home: homeDir,
+      input: {
+        slug: 'cody',
+        name: 'Cody',
+        description: 'Offline edit',
+        harness: 'antigravity',
+        model: 'gemini-4-neon',
+        effort: 'high',
+        skills: ['review-pr'],
+        mcp: {},
+        instructions: 'Pending agent edit.'
+      }
+    })
+    assert.equal(agentRes.pushed, false)
+    assert.equal(agentRes.hasLocalChanges, true)
+
+    const skillRes = await saveSkillToPack({
+      packDir: cloneDir,
+      packSlug: 'my-pack',
+      packUrl: bareRemote,
+      home: homeDir,
+      input: {
+        slug: 'review-pr',
+        description: 'Review PRs thoroughly',
+        content: 'Check every diff carefully.'
+      }
+    })
+    assert.equal(skillRes.pushed, false)
+    assert.equal(skillRes.hasLocalChanges, true)
+    assert.deepEqual(
+      listPendingOverrides('my-pack', homeDir).map((i) => i.label),
+      ['agent:cody', 'skill:review-pr']
+    )
+
+    // Back online: retryPendingOverrides pushes both cleanly and clears the pending queue.
+    execFileSync('git', ['-C', cloneDir, 'remote', 'set-url', 'origin', bareRemote])
+    const retried = await retryPendingOverrides({
+      packDir: cloneDir,
+      packSlug: 'my-pack',
+      packUrl: bareRemote,
+      home: homeDir
+    })
+    assert.equal(retried.retried, true)
+    assert.equal(retried.pushed, true)
+    assert.deepEqual(retried.items, ['agent:cody', 'skill:review-pr'])
+    assert.equal(listPendingOverrides('my-pack', homeDir).length, 0)
+    assert.ok(existsSync(join(cloneDir, 'agents', 'cody', 'agent.md')))
+    assert.ok(existsSync(join(cloneDir, 'skills', 'review-pr', 'SKILL.md')))
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

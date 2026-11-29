@@ -109,17 +109,26 @@ function rescuePackOverrideFiles(
     const normalized = rel.replace(/\\/g, '/').trim()
     const agentMatch = /^agents\/([^/]+)\/agent\.md$/i.exec(normalized)
     const botMatch = /^bots\/([^/]+)\/bot\.md$/i.exec(normalized)
-    if (!agentMatch && !botMatch) continue
+    const skillMatch = /^skills\/([^/]+)\/SKILL\.md$/i.exec(normalized)
+    if (!agentMatch && !botMatch && !skillMatch) continue
     const absSrc = join(dir, normalized)
     if (!existsSync(absSrc)) continue
     try {
       const content = readFileSync(absSrc, 'utf8')
       const dest = agentMatch
         ? join(baseOverrides, 'agents', slugify(agentMatch[1]), 'agent.md')
-        : join(baseOverrides, 'bots', slugify(botMatch![1]), 'bot.md')
+        : botMatch
+          ? join(baseOverrides, 'bots', slugify(botMatch[1]), 'bot.md')
+          : join(baseOverrides, 'skills', slugify(skillMatch![1]), 'SKILL.md')
       mkdirSync(dirname(dest), { recursive: true })
       writeFileSync(dest, content, 'utf8')
-      rescued.push(agentMatch ? `agent:${slugify(agentMatch[1])}` : `bot:${slugify(botMatch![1])}`)
+      rescued.push(
+        agentMatch
+          ? `agent:${slugify(agentMatch[1])}`
+          : botMatch
+            ? `bot:${slugify(botMatch[1])}`
+            : `skill:${slugify(skillMatch![1])}`
+      )
     } catch {
       // Best-effort rescue.
     }
@@ -127,10 +136,29 @@ function rescuePackOverrideFiles(
   return rescued
 }
 
+export async function readPackHeadInfo(
+  dir: string,
+  timeout = 10_000
+): Promise<{ commitSha?: string; commitSubject?: string }> {
+  if (!existsSync(join(dir, '.git'))) return {}
+  try {
+    const { stdout } = await gitRun(dir, ['log', '-1', '--format=%h%n%s'], timeout)
+    const lines = stdout.trim().split(/\r?\n/)
+    return {
+      ...(lines[0]?.trim() ? { commitSha: lines[0].trim() } : {}),
+      ...(lines[1]?.trim() ? { commitSubject: lines[1].trim() } : {})
+    }
+  } catch {
+    return {}
+  }
+}
+
 export interface SyncPackRepoResult {
   slug: string
   url: string
   dir: string
+  commitSha?: string
+  commitSubject?: string
   recoveryNote?: string
 }
 
@@ -215,15 +243,17 @@ export async function syncPackGitRepo(
       await gitRun(dir, ['pull', '--ff-only', '-q'], timeout)
     }
 
-    return { slug, url, dir, ...(recoveryNote ? { recoveryNote } : {}) }
+    const head = await readPackHeadInfo(dir, timeout)
+    return { slug, url, dir, ...head, ...(recoveryNote ? { recoveryNote } : {}) }
   }
 
   if (existsSync(dir)) {
     rmSync(dir, { recursive: true, force: true })
   }
-  await execFileAsync('git', ['clone', '--depth', '1', '-q', url, dir], {
+  await execFileAsync('git', ['clone', '-q', url, dir], {
     timeout,
     env: { ...process.env, GIT_TERMINAL_PROMPT: '0' }
   })
-  return { slug, url, dir }
+  const head = await readPackHeadInfo(dir, timeout)
+  return { slug, url, dir, ...head }
 }

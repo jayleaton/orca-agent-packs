@@ -24,14 +24,27 @@ import {
   normalizePackGitUrl,
   packSlugFromUrl,
   parsePackUrls,
+  readPackHeadInfo,
   syncPackGitRepo
 } from './pack-sync'
 import {
+  applyUpstreamUpdates,
+  checkUpstreamUpdates,
+  detectPackWriteAccess,
+  makePackMine,
+  readPackMeta,
+  savePackMeta,
+  skipUpstreamUpdates
+} from './pack-upstream'
+import {
+  listPendingOverrides,
   loadPackWithOverrides,
   removeLocalAgentOverride,
   removeLocalBotOverride,
+  retryPendingOverrides,
   saveAgentToPack,
-  saveBotToPack
+  saveBotToPack,
+  saveSkillToPack
 } from './pack-writer'
 import { buildPackLaunchCommand } from './shell-builder'
 import { provisionWorkspaceForAgent, type ProvisionResult } from './workspace-provisioner'
@@ -42,6 +55,11 @@ import {
 } from './workspace-records'
 
 const execFileAsync = promisify(execFile)
+const PERIODIC_SYNC_INTERVAL_MS = 2 * 60_000
+const WRITE_ACCESS_CACHE_MS = 10 * 60_000
+
+let activePeriodicTimer: ReturnType<typeof setInterval> | null = null
+let activeDisposer: (() => void) | null = null
 
 interface WorkspaceRecord {
   id: string
@@ -154,6 +172,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let syncing = false
   let inFlightSync: Promise<PacksSnapshot> | null = null
   let syncQueued = false
+  let lastFullSyncAt = 0
   let packUrlsText = ''
   let selectedAgentSlug: string | null = null
   let activeContext: {
@@ -162,6 +181,19 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     displayName: string
   } | null = null
   let disposed = false
+  const writeAccessCache = new Map<string, { canPush: boolean; checkedAt: number }>()
+
+  if (activePeriodicTimer) {
+    clearInterval(activePeriodicTimer)
+    activePeriodicTimer = null
+  }
+  activeDisposer = () => {
+    disposed = true
+    if (activePeriodicTimer) {
+      clearInterval(activePeriodicTimer)
+      activePeriodicTimer = null
+    }
+  }
 
   function rebuildAgentIndex(): void {
     agentsBySlug.clear()
@@ -190,6 +222,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   function toBotSummary(bot: PackBot): PackBotSummary {
     const preview = bot.soul.replace(/\s+/g, ' ').trim()
+    const pinned = Boolean(packStatus.get(bot.packSlug)?.pinnedBots.includes(bot.slug))
     return {
       slug: bot.slug,
       name: bot.name,
@@ -204,7 +237,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       packUrl: bot.packUrl,
       soul: bot.soul,
       soulPreview: preview.length > 180 ? `${preview.slice(0, 177)}...` : preview,
-      hasLocalChanges: Boolean(bot.hasLocalChanges)
+      hasLocalChanges: Boolean(bot.hasLocalChanges),
+      pinned
     }
   }
 
@@ -240,6 +274,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   function toAgentSummary(agent: PackAgent): PackAgentSummary {
     const preview = agent.instructions.replace(/\s+/g, ' ').trim()
+    const pinned = Boolean(packStatus.get(agent.packSlug)?.pinnedAgents.includes(agent.slug))
     return {
       slug: agent.slug,
       name: agent.name,
@@ -255,7 +290,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       packUrl: agent.packUrl,
       instructions: agent.instructions,
       instructionsPreview: preview.length > 180 ? `${preview.slice(0, 177)}...` : preview,
-      hasLocalChanges: Boolean(agent.hasLocalChanges)
+      hasLocalChanges: Boolean(agent.hasLocalChanges),
+      pinned
     }
   }
 
@@ -302,6 +338,66 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   }
 
+  function buildPackSummaryEntry(args: {
+    slug: string
+    url: string
+    dir: string
+    loaded: LoadedPack | null
+    status: 'ready' | 'syncing' | 'error'
+    existing?: PackSummary
+    canPush?: boolean
+    commitSha?: string
+    commitSubject?: string
+    lastSyncedAt?: number
+    recoveryNote?: string
+    error?: string
+    upstreamHeadSha?: string
+    upstreamUpdates?: PackSummary['upstreamUpdates']
+    upstreamSkipped?: boolean
+    upstreamError?: string
+  }): PackSummary {
+    const { slug, url, dir, loaded, status, existing } = args
+    const meta = readPackMeta(dir, slug)
+    const pending = listPendingOverrides(slug)
+    const canPush = args.canPush ?? existing?.canPush ?? true
+    const role: 'mine' | 'upstream' = canPush || Boolean(meta.upstreamUrl) ? 'mine' : 'upstream'
+    const commitSha = args.commitSha ?? existing?.commitSha
+    const commitSubject = args.commitSubject ?? existing?.commitSubject
+    const lastSyncedAt = args.lastSyncedAt ?? existing?.lastSyncedAt
+    const recoveryNote = args.recoveryNote ?? existing?.recoveryNote
+    const upstreamHeadSha = args.upstreamHeadSha ?? existing?.upstreamHeadSha
+    const upstreamUpdates = args.upstreamUpdates ?? existing?.upstreamUpdates ?? []
+    const upstreamSkipped = args.upstreamSkipped ?? existing?.upstreamSkipped ?? false
+    const upstreamError = args.upstreamError ?? existing?.upstreamError
+    return {
+      slug,
+      url,
+      role,
+      canPush,
+      status,
+      ...(args.error ? { error: args.error } : {}),
+      ...(recoveryNote ? { recoveryNote } : {}),
+      ...(commitSha ? { commitSha } : {}),
+      ...(commitSubject ? { commitSubject } : {}),
+      ...(lastSyncedAt ? { lastSyncedAt } : {}),
+      agentCount: loaded?.agents.length ?? existing?.agentCount ?? 0,
+      botCount: loaded?.bots.length ?? existing?.botCount ?? 0,
+      skillCount: loaded?.skills.length ?? existing?.skillCount ?? 0,
+      skills: loaded?.skills ?? existing?.skills ?? [],
+      hasLocalChanges: Boolean(loaded?.hasLocalChanges || pending.length > 0),
+      pendingSyncCount: pending.length,
+      ...(pending.length > 0 ? { pendingSyncItems: pending.map((p) => p.label) } : {}),
+      ...(meta.upstreamUrl ? { upstreamUrl: meta.upstreamUrl } : {}),
+      updatePolicy: meta.updatePolicy,
+      pinnedAgents: meta.pinnedAgents,
+      pinnedBots: meta.pinnedBots,
+      ...(upstreamHeadSha ? { upstreamHeadSha } : {}),
+      upstreamUpdates,
+      ...(upstreamSkipped ? { upstreamSkipped } : {}),
+      ...(upstreamError ? { upstreamError } : {})
+    }
+  }
+
   function loadCachedPacksFromDisk(urls: string[]): void {
     const activeSlugs = new Set<string>()
     for (const rawUrl of urls) {
@@ -309,33 +405,33 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const slug = packSlugFromUrl(url)
       activeSlugs.add(slug)
       const dir = localPackDir(slug)
+      const existing = packStatus.get(slug)
       if (existsSync(dir)) {
         const loaded = loadPackWithOverrides(dir, slug, url)
         packsBySlug.set(slug, loaded)
-        const existing = packStatus.get(slug)
-        packStatus.set(slug, {
+        packStatus.set(
           slug,
-          url,
-          status: existing?.status ?? 'ready',
-          ...(existing?.error ? { error: existing.error } : {}),
-          ...(existing?.lastSyncedAt ? { lastSyncedAt: existing.lastSyncedAt } : {}),
-          agentCount: loaded.agents.length,
-          botCount: loaded.bots.length,
-          skillCount: loaded.skills.length,
-          skills: loaded.skills,
-          hasLocalChanges: Boolean(loaded.hasLocalChanges)
-        })
-      } else if (!packStatus.has(slug)) {
-        packStatus.set(slug, {
+          buildPackSummaryEntry({
+            slug,
+            url,
+            dir,
+            loaded,
+            status: existing?.status ?? 'ready',
+            existing,
+            ...(existing?.error ? { error: existing.error } : {})
+          })
+        )
+      } else if (!existing) {
+        packStatus.set(
           slug,
-          url,
-          status: 'syncing',
-          agentCount: 0,
-          botCount: 0,
-          skillCount: 0,
-          skills: [],
-          hasLocalChanges: false
-        })
+          buildPackSummaryEntry({
+            slug,
+            url,
+            dir,
+            loaded: null,
+            status: 'syncing'
+          })
+        )
       }
     }
     for (const slug of [...packsBySlug.keys()]) {
@@ -347,6 +443,20 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     rebuildAgentIndex()
   }
 
+  async function resolveWriteAccessCached(
+    url: string,
+    dir: string,
+    forceRefresh = false
+  ): Promise<boolean> {
+    const cached = writeAccessCache.get(url)
+    if (!forceRefresh && cached && Date.now() - cached.checkedAt < WRITE_ACCESS_CACHE_MS) {
+      return cached.canPush
+    }
+    const res = await detectPackWriteAccess(url, dir)
+    writeAccessCache.set(url, { canPush: res.canPush, checkedAt: Date.now() })
+    return res.canPush
+  }
+
   async function readConfiguredPackUrls(): Promise<string[]> {
     try {
       const raw = await orca.settings.get('packUrls')
@@ -355,6 +465,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     } catch {
       return []
     }
+  }
+
+  function syncIfStale(maxAgeMs = 15_000): Promise<PacksSnapshot> {
+    if (inFlightSync) return inFlightSync
+    if (lastFullSyncAt > 0 && Date.now() - lastFullSyncAt < maxAgeMs) {
+      return Promise.resolve(buildSnapshot())
+    }
+    return syncConfiguredPacks()
   }
 
   function syncConfiguredPacks(): Promise<PacksSnapshot> {
@@ -379,6 +497,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     loadCachedPacksFromDisk(urls)
     if (urls.length === 0) {
       syncing = false
+      lastFullSyncAt = Date.now()
       publishSnapshot()
       return buildSnapshot()
     }
@@ -388,17 +507,17 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const url = normalizePackGitUrl(rawUrl)
       const slug = packSlugFromUrl(url)
       const prev = packStatus.get(slug)
-      packStatus.set(slug, {
+      packStatus.set(
         slug,
-        url,
-        status: 'syncing',
-        ...(prev?.lastSyncedAt ? { lastSyncedAt: prev.lastSyncedAt } : {}),
-        agentCount: prev?.agentCount ?? 0,
-        botCount: prev?.botCount ?? 0,
-        skillCount: prev?.skillCount ?? 0,
-        skills: prev?.skills ?? [],
-        hasLocalChanges: prev?.hasLocalChanges ?? false
-      })
+        buildPackSummaryEntry({
+          slug,
+          url,
+          dir: localPackDir(slug),
+          loaded: packsBySlug.get(slug) ?? null,
+          status: 'syncing',
+          existing: prev
+        })
+      )
     }
     publishSnapshot()
 
@@ -408,23 +527,73 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         const slug = packSlugFromUrl(url)
         try {
           const synced = await syncPackGitRepo(url)
+          let commitSha = synced.commitSha
+          let commitSubject = synced.commitSubject
+          const notes: string[] = []
+          if (synced.recoveryNote) notes.push(synced.recoveryNote)
+
+          // Automatically retry any pending offline overrides on every sync.
+          const pendingBefore = listPendingOverrides(slug)
+          if (pendingBefore.length > 0) {
+            const retried = await retryPendingOverrides({
+              packDir: synced.dir,
+              packSlug: slug,
+              packUrl: url
+            })
+            if (retried.pushed) {
+              notes.push(retried.message)
+              const head = await readPackHeadInfo(synced.dir)
+              commitSha = head.commitSha ?? commitSha
+              commitSubject = head.commitSubject ?? commitSubject
+            } else {
+              orca.log(retried.message)
+            }
+          }
+
+          const canPush = await resolveWriteAccessCached(url, synced.dir)
+
+          // Check (and auto-apply if policy === 'auto') upstream template updates.
+          const upstream = await checkUpstreamUpdates({
+            packDir: synced.dir,
+            packSlug: slug,
+            packUrl: url
+          })
+          if (upstream.autoAppliedPaths && upstream.autoAppliedPaths.length > 0) {
+            notes.push(`Auto-merged ${upstream.autoAppliedPaths.length} upstream file(s).`)
+            const head = await readPackHeadInfo(synced.dir)
+            commitSha = head.commitSha ?? commitSha
+            commitSubject = head.commitSubject ?? commitSubject
+          }
+
           const loaded = loadPackWithOverrides(synced.dir, synced.slug, synced.url)
           packsBySlug.set(slug, loaded)
-          packStatus.set(slug, {
+          packStatus.set(
             slug,
-            url,
-            status: 'ready',
-            ...(synced.recoveryNote ? { recoveryNote: synced.recoveryNote } : {}),
-            lastSyncedAt: Date.now(),
-            agentCount: loaded.agents.length,
-            botCount: loaded.bots.length,
-            skillCount: loaded.skills.length,
-            skills: loaded.skills,
-            hasLocalChanges: Boolean(loaded.hasLocalChanges)
-          })
+            buildPackSummaryEntry({
+              slug,
+              url,
+              dir: synced.dir,
+              loaded,
+              status: 'ready',
+              canPush,
+              commitSha,
+              commitSubject,
+              lastSyncedAt: Date.now(),
+              recoveryNote: notes.length > 0 ? notes.join(' ') : undefined,
+              upstreamHeadSha: upstream.upstreamHeadSha,
+              upstreamUpdates: upstream.updates,
+              upstreamSkipped: upstream.skipped,
+              upstreamError: upstream.error
+            })
+          )
+          const shaTag = commitSha ? ` (${commitSha})` : ''
+          const upTag =
+            upstream.updates.length > 0 && !upstream.skipped
+              ? `, ${upstream.updates.length} upstream update(s)`
+              : ''
           orca.log(
-            `Synced pack ${slug}: ${loaded.agents.length} agents, ${loaded.bots.length} bots, ${loaded.skills.length} skills` +
-              (synced.recoveryNote ? ` (${synced.recoveryNote})` : '')
+            `Synced pack ${slug}${shaTag}: ${loaded.agents.length} agents, ${loaded.bots.length} bots, ${loaded.skills.length} skills${upTag}` +
+              (notes.length > 0 ? ` — ${notes.join(' ')}` : '')
           )
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error)
@@ -433,17 +602,21 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           if (fallbackPack) {
             packsBySlug.set(slug, fallbackPack)
           }
-          packStatus.set(slug, {
+          const head = existsSync(dir) ? await readPackHeadInfo(dir) : {}
+          packStatus.set(
             slug,
-            url,
-            status: 'error',
-            error: message,
-            agentCount: fallbackPack?.agents.length ?? 0,
-            botCount: fallbackPack?.bots.length ?? 0,
-            skillCount: fallbackPack?.skills.length ?? 0,
-            skills: fallbackPack?.skills ?? [],
-            hasLocalChanges: Boolean(fallbackPack?.hasLocalChanges)
-          })
+            buildPackSummaryEntry({
+              slug,
+              url,
+              dir,
+              loaded: fallbackPack,
+              status: 'error',
+              existing: packStatus.get(slug),
+              commitSha: head.commitSha,
+              commitSubject: head.commitSubject,
+              error: message
+            })
+          )
           orca.log(`Failed to sync pack ${slug}: ${message}`)
         }
       })
@@ -451,6 +624,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
     rebuildAgentIndex()
     syncing = false
+    lastFullSyncAt = Date.now()
     publishSnapshot()
     return buildSnapshot()
   }
@@ -570,6 +744,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     slug: string,
     explicitPath?: string
   ): Promise<ProvisionResult> {
+    await Promise.race([
+      syncIfStale(15_000).catch(() => undefined),
+      new Promise((resolve) => setTimeout(resolve, 4000))
+    ])
     const agent = agentsBySlug.get(slugify(slug))
     if (!agent) {
       throw new Error(`Unknown pack agent: ${slug}`)
@@ -627,6 +805,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     slug: string,
     prompt?: string
   ): Promise<{ terminalId: string; workspaceId: string; agent: string }> {
+    await Promise.race([
+      syncIfStale(15_000).catch(() => undefined),
+      new Promise((resolve) => setTimeout(resolve, 4000))
+    ])
     const agent = agentsBySlug.get(slugify(slug))
     if (!agent) {
       throw new Error(`Unknown pack agent: ${slug}`)
@@ -682,6 +864,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   // Hooks: must stay well under the 2s hook budget (no git/network I/O here).
   orca.hooks.on('workspace.create.before', (event, next) => {
     pruneStaleState()
+    // Refresh packs asynchronously if stale (hooks must stay under the 2s budget).
+    void syncIfStale(30_000)
     pendingCreates.push({
       name: event.name,
       branch: event.branch,
@@ -722,6 +906,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   orca.hooks.on('agent.launch.before', async (event, next) => {
     pruneStaleState()
+    // Keep pack clones warm without blocking launch beyond the 2s hook budget.
+    void syncIfStale(30_000)
     const agents = listAgents()
     if (agents.length === 0) {
       orca.log(`agent.launch.before skipped (no agents loaded): agent=${event.agent} workspace=${event.workspaceId ?? 'none'}`)
@@ -903,6 +1089,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   // Panel RPC bridge.
   orca.panels.handle('packs.state', () => buildSnapshot())
+  orca.panels.handle('packs.panelOpened', () => {
+    void syncIfStale(5_000)
+    return buildSnapshot()
+  })
   orca.panels.handle('packs.sync', () => syncConfiguredPacks())
   orca.panels.handle('packs.setPackUrls', async ({ packUrls }) => {
     const nextValue = typeof packUrls === 'string' ? packUrls : ''
@@ -978,18 +1168,68 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const reloaded = loadPackWithOverrides(packDir, req.packSlug, packUrl)
     packsBySlug.set(req.packSlug, reloaded)
     const prev = packStatus.get(req.packSlug)
-    packStatus.set(req.packSlug, {
-      slug: req.packSlug,
-      url: packUrl,
-      status: prev?.status === 'error' ? 'error' : 'ready',
-      ...(prev?.error ? { error: prev.error } : {}),
-      lastSyncedAt: Date.now(),
-      agentCount: reloaded.agents.length,
-      botCount: reloaded.bots.length,
-      skillCount: reloaded.skills.length,
-      skills: reloaded.skills,
-      hasLocalChanges: Boolean(reloaded.hasLocalChanges)
+    const head = await readPackHeadInfo(packDir)
+    packStatus.set(
+      req.packSlug,
+      buildPackSummaryEntry({
+        slug: req.packSlug,
+        url: packUrl,
+        dir: packDir,
+        loaded: reloaded,
+        status: prev?.status === 'error' ? 'error' : 'ready',
+        existing: prev,
+        commitSha: head.commitSha,
+        commitSubject: head.commitSubject,
+        lastSyncedAt: Date.now(),
+        ...(prev?.error ? { error: prev.error } : {})
+      })
+    )
+    rebuildAgentIndex()
+    publishSnapshot()
+    orca.log(saved.message)
+    return {
+      snapshot: buildSnapshot(),
+      ...saved
+    }
+  })
+  orca.panels.handle('packs.saveSkill', async (req) => {
+    const pack = packsBySlug.get(req.packSlug)
+    const status = packStatus.get(req.packSlug)
+    if (!pack && !status) {
+      throw new Error(`Unknown pack: ${req.packSlug}`)
+    }
+    const packDir = pack?.dir ?? localPackDir(req.packSlug)
+    const packUrl = pack?.url ?? status?.url ?? ''
+    const saved = await saveSkillToPack({
+      packDir,
+      packSlug: req.packSlug,
+      packUrl,
+      input: {
+        slug: req.slug,
+        name: req.name,
+        description: req.description,
+        content: req.content
+      }
     })
+    const reloaded = loadPackWithOverrides(packDir, req.packSlug, packUrl)
+    packsBySlug.set(req.packSlug, reloaded)
+    const prev = packStatus.get(req.packSlug)
+    const head = await readPackHeadInfo(packDir)
+    packStatus.set(
+      req.packSlug,
+      buildPackSummaryEntry({
+        slug: req.packSlug,
+        url: packUrl,
+        dir: packDir,
+        loaded: reloaded,
+        status: prev?.status === 'error' ? 'error' : 'ready',
+        existing: prev,
+        commitSha: head.commitSha,
+        commitSubject: head.commitSubject,
+        lastSyncedAt: Date.now(),
+        ...(prev?.error ? { error: prev.error } : {})
+      })
+    )
     rebuildAgentIndex()
     publishSnapshot()
     orca.log(saved.message)
@@ -1035,18 +1275,22 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const reloaded = loadPackWithOverrides(packDir, req.packSlug, packUrl)
     packsBySlug.set(req.packSlug, reloaded)
     const prev = packStatus.get(req.packSlug)
-    packStatus.set(req.packSlug, {
-      slug: req.packSlug,
-      url: packUrl,
-      status: prev?.status === 'error' ? 'error' : 'ready',
-      ...(prev?.error ? { error: prev.error } : {}),
-      lastSyncedAt: Date.now(),
-      agentCount: reloaded.agents.length,
-      botCount: reloaded.bots.length,
-      skillCount: reloaded.skills.length,
-      skills: reloaded.skills,
-      hasLocalChanges: Boolean(reloaded.hasLocalChanges)
-    })
+    const head = await readPackHeadInfo(packDir)
+    packStatus.set(
+      req.packSlug,
+      buildPackSummaryEntry({
+        slug: req.packSlug,
+        url: packUrl,
+        dir: packDir,
+        loaded: reloaded,
+        status: prev?.status === 'error' ? 'error' : 'ready',
+        existing: prev,
+        commitSha: head.commitSha,
+        commitSubject: head.commitSubject,
+        lastSyncedAt: Date.now(),
+        ...(prev?.error ? { error: prev.error } : {})
+      })
+    )
     rebuildAgentIndex()
     publishSnapshot()
     orca.log(saved.message)
@@ -1059,6 +1303,203 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     removeLocalBotOverride(packSlug, slugify(slug))
     const urls = await readConfiguredPackUrls()
     loadCachedPacksFromDisk(urls)
+    publishSnapshot()
+    return buildSnapshot()
+  })
+  orca.panels.handle('packs.retryPendingSync', async ({ packSlug }) => {
+    const pack = packsBySlug.get(packSlug)
+    const status = packStatus.get(packSlug)
+    if (!pack && !status) throw new Error(`Unknown pack: ${packSlug}`)
+    const packDir = pack?.dir ?? localPackDir(packSlug)
+    const packUrl = pack?.url ?? status?.url ?? ''
+    const res = await retryPendingOverrides({ packDir, packSlug, packUrl })
+    const reloaded = loadPackWithOverrides(packDir, packSlug, packUrl)
+    packsBySlug.set(packSlug, reloaded)
+    const head = await readPackHeadInfo(packDir)
+    packStatus.set(
+      packSlug,
+      buildPackSummaryEntry({
+        slug: packSlug,
+        url: packUrl,
+        dir: packDir,
+        loaded: reloaded,
+        status: 'ready',
+        existing: packStatus.get(packSlug),
+        commitSha: head.commitSha,
+        commitSubject: head.commitSubject,
+        lastSyncedAt: Date.now()
+      })
+    )
+    rebuildAgentIndex()
+    publishSnapshot()
+    orca.log(res.message)
+    return { snapshot: buildSnapshot(), pushed: res.pushed, message: res.message }
+  })
+  orca.panels.handle('packs.makeItMine', async ({ packSlug, repoName, targetUrl }) => {
+    const pack = packsBySlug.get(packSlug)
+    const status = packStatus.get(packSlug)
+    if (!pack && !status) throw new Error(`Unknown pack: ${packSlug}`)
+    const packDir = pack?.dir ?? localPackDir(packSlug)
+    const upstreamUrl = pack?.url ?? status?.url ?? ''
+    const made = await makePackMine({ packDir, packSlug, upstreamUrl, repoName, targetUrl })
+    // Switch configured packUrls from the upstream template URL to the user's new private pack URL.
+    const existingUrls = await readConfiguredPackUrls()
+    const targetNorm = normalizePackGitUrl(upstreamUrl)
+    const replaced = existingUrls.map((u) =>
+      normalizePackGitUrl(u) === targetNorm ? made.newUrl : u
+    )
+    if (!replaced.some((u) => normalizePackGitUrl(u) === normalizePackGitUrl(made.newUrl))) {
+      replaced.push(made.newUrl)
+    }
+    const nextValue = replaced.join('\n')
+    await orca.settings.set('packUrls', nextValue)
+    packUrlsText = nextValue
+    writeAccessCache.set(normalizePackGitUrl(made.newUrl), { canPush: true, checkedAt: Date.now() })
+    const snap = await syncConfiguredPacks()
+    orca.log(made.message)
+    return {
+      snapshot: snap,
+      newUrl: made.newUrl,
+      newPackSlug: made.newPackSlug,
+      upstreamUrl: made.upstreamUrl,
+      message: made.message
+    }
+  })
+  orca.panels.handle('packs.setUpdatePolicy', async ({ packSlug, updatePolicy }) => {
+    const pack = packsBySlug.get(packSlug)
+    const status = packStatus.get(packSlug)
+    if (!pack && !status) throw new Error(`Unknown pack: ${packSlug}`)
+    const packDir = pack?.dir ?? localPackDir(packSlug)
+    const packUrl = pack?.url ?? status?.url ?? ''
+    await savePackMeta({
+      packDir,
+      packSlug,
+      packUrl,
+      patch: { updatePolicy },
+      commitMsg: `Set upstream update policy to ${updatePolicy}`
+    })
+    return syncConfiguredPacks()
+  })
+  orca.panels.handle('packs.togglePin', async ({ packSlug, kind, slug, pinned }) => {
+    const pack = packsBySlug.get(packSlug)
+    const status = packStatus.get(packSlug)
+    if (!pack && !status) throw new Error(`Unknown pack: ${packSlug}`)
+    const packDir = pack?.dir ?? localPackDir(packSlug)
+    const packUrl = pack?.url ?? status?.url ?? ''
+    const cleanSlug = slugify(slug)
+    const current = readPackMeta(packDir, packSlug)
+    const list = kind === 'agent' ? [...current.pinnedAgents] : [...current.pinnedBots]
+    const nextList = pinned
+      ? Array.from(new Set([...list, cleanSlug])).sort()
+      : list.filter((s) => s !== cleanSlug)
+    await savePackMeta({
+      packDir,
+      packSlug,
+      packUrl,
+      patch: kind === 'agent' ? { pinnedAgents: nextList } : { pinnedBots: nextList },
+      commitMsg: `${pinned ? 'Pin' : 'Unpin'} ${kind} ${cleanSlug}`
+    })
+    const upstream = await checkUpstreamUpdates({ packDir, packSlug, packUrl })
+    const reloaded = loadPackWithOverrides(packDir, packSlug, packUrl)
+    packsBySlug.set(packSlug, reloaded)
+    const head = await readPackHeadInfo(packDir)
+    packStatus.set(
+      packSlug,
+      buildPackSummaryEntry({
+        slug: packSlug,
+        url: packUrl,
+        dir: packDir,
+        loaded: reloaded,
+        status: 'ready',
+        existing: packStatus.get(packSlug),
+        commitSha: head.commitSha,
+        commitSubject: head.commitSubject,
+        upstreamHeadSha: upstream.upstreamHeadSha,
+        upstreamUpdates: upstream.updates,
+        upstreamSkipped: upstream.skipped,
+        upstreamError: upstream.error
+      })
+    )
+    rebuildAgentIndex()
+    publishSnapshot()
+    return buildSnapshot()
+  })
+  orca.panels.handle('packs.acceptUpstreamUpdates', async ({ packSlug, paths, conflictResolution }) => {
+    const pack = packsBySlug.get(packSlug)
+    const status = packStatus.get(packSlug)
+    if (!pack && !status) throw new Error(`Unknown pack: ${packSlug}`)
+    const packDir = pack?.dir ?? localPackDir(packSlug)
+    const packUrl = pack?.url ?? status?.url ?? ''
+    const applied = await applyUpstreamUpdates({
+      packDir,
+      packSlug,
+      packUrl,
+      paths,
+      conflictResolution
+    })
+    const upstream = await checkUpstreamUpdates({ packDir, packSlug, packUrl })
+    const reloaded = loadPackWithOverrides(packDir, packSlug, packUrl)
+    packsBySlug.set(packSlug, reloaded)
+    const head = await readPackHeadInfo(packDir)
+    packStatus.set(
+      packSlug,
+      buildPackSummaryEntry({
+        slug: packSlug,
+        url: packUrl,
+        dir: packDir,
+        loaded: reloaded,
+        status: 'ready',
+        existing: packStatus.get(packSlug),
+        commitSha: head.commitSha,
+        commitSubject: head.commitSubject,
+        lastSyncedAt: Date.now(),
+        upstreamHeadSha: upstream.upstreamHeadSha,
+        upstreamUpdates: upstream.updates,
+        upstreamSkipped: upstream.skipped,
+        upstreamError: upstream.error
+      })
+    )
+    rebuildAgentIndex()
+    publishSnapshot()
+    orca.log(applied.message)
+    return {
+      snapshot: buildSnapshot(),
+      appliedPaths: applied.appliedPaths,
+      skippedPinned: applied.skippedPinned,
+      conflictsRemaining: applied.conflictsRemaining,
+      pushed: applied.pushed,
+      message: applied.message
+    }
+  })
+  orca.panels.handle('packs.skipUpstreamUpdates', async ({ packSlug }) => {
+    const pack = packsBySlug.get(packSlug)
+    const status = packStatus.get(packSlug)
+    if (!pack && !status) throw new Error(`Unknown pack: ${packSlug}`)
+    const packDir = pack?.dir ?? localPackDir(packSlug)
+    const packUrl = pack?.url ?? status?.url ?? ''
+    await skipUpstreamUpdates({ packDir, packSlug, packUrl })
+    const upstream = await checkUpstreamUpdates({ packDir, packSlug, packUrl })
+    const reloaded = loadPackWithOverrides(packDir, packSlug, packUrl)
+    packsBySlug.set(packSlug, reloaded)
+    const head = await readPackHeadInfo(packDir)
+    packStatus.set(
+      packSlug,
+      buildPackSummaryEntry({
+        slug: packSlug,
+        url: packUrl,
+        dir: packDir,
+        loaded: reloaded,
+        status: 'ready',
+        existing: packStatus.get(packSlug),
+        commitSha: head.commitSha,
+        commitSubject: head.commitSubject,
+        upstreamHeadSha: upstream.upstreamHeadSha,
+        upstreamUpdates: upstream.updates,
+        upstreamSkipped: upstream.skipped,
+        upstreamError: upstream.error
+      })
+    )
+    rebuildAgentIndex()
     publishSnapshot()
     return buildSnapshot()
   })
@@ -1297,11 +1738,17 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return { launched: true, ...launched }
   })
 
-  // Background warmup (never blocks activate).
+  // Background warmup (never blocks activate) + periodic multi-device sync.
   void refreshWorkspaces()
   void syncConfiguredPacks()
+  activePeriodicTimer = setInterval(() => {
+    if (disposed) return
+    void syncConfiguredPacks()
+  }, PERIODIC_SYNC_INTERVAL_MS)
+  activePeriodicTimer.unref?.()
 }
 
 export function deactivate(): void {
-  // Worker teardown is handled by Orca; nothing persistent to flush.
+  activeDisposer?.()
+  activeDisposer = null
 }
