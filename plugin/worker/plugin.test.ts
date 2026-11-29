@@ -2764,6 +2764,23 @@ test('Fleet deduplicates repeated dispatches of the same worker, caps history at
       if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
         return JSON.stringify({ ok: true, result: { items: historyItems } })
       }
+      if (args[0] === 'orchestration' && args[1] === 'worker-list') {
+        return JSON.stringify({
+          ok: true,
+          result: {
+            workers: [
+              {
+                dispatchId: 'ctx_orphaned_retained',
+                state: 'succeeded',
+                liveness: 'exited',
+                terminalState: 'retained',
+                workspace: 'repo::/ws/deleted-proof-worktree',
+                host: 'local'
+              }
+            ]
+          }
+        })
+      }
       return JSON.stringify({ ok: true, result: { workers: [], worktrees: [], lines: [] } })
     }
     const fleet = await collectFleetSnapshot({
