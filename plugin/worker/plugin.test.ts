@@ -8,6 +8,11 @@ import { loadPackFromDir, parseAgentMarkdown } from './pack-parser'
 import { packSlugFromUrl, parsePackUrls } from './pack-sync'
 import { buildPackLaunchCommand } from './shell-builder'
 
+function posixScript(command: string): string {
+  const b64 = /FromBase64String\('([A-Za-z0-9+/=]+)'\)/.exec(command)?.[1]
+  return b64 ? Buffer.from(b64, 'base64').toString('utf8') : command
+}
+
 test('parses agent.md YAML frontmatter including skills, fallbacks, and mcp', () => {
   const md = `---
 name: "Cody"
@@ -127,8 +132,11 @@ test('builds POSIX launch commands for antigravity, claude, codex, and opencode'
     windowsPowerShell: true
   })
   assert.ok(winCmd.includes(`C:\\Program Files\\Git\\bin\\sh.exe`))
-  assert.ok(winCmd.includes('-c '))
-  assert.ok(winCmd.includes(`''gemini-4-neon''`))
+  assert.ok(!winCmd.includes('"'))
+  assert.ok(!winCmd.includes('& ('))
+  const script = posixScript(winCmd)
+  assert.ok(script.startsWith('rm -f "$0" 2>/dev/null; '))
+  assert.ok(script.includes(`exec 'agy' '--dangerously-skip-permissions' '--model' 'gemini-4-neon'`))
 })
 
 test('matches longest agent slug prefix and checks harness compatibility', () => {
@@ -149,8 +157,9 @@ test('matches longest agent slug prefix and checks harness compatibility', () =>
 
 test('worker hooks rewrite command on workspace prefix match and prepend instructions only on first prompt', async () => {
   const tmpHome = mkdtempSync(join(tmpdir(), 'orca-agent-packs-test-'))
-  const prevHome = process.env.HOME
+  const prevEnv = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE }
   process.env.HOME = tmpHome
+  process.env.USERPROFILE = tmpHome
   try {
     const packUrl = 'https://example.invalid/demo/pack.git'
     const packSlug = packSlugFromUrl(packUrl)
@@ -193,7 +202,7 @@ test('worker hooks rewrite command on workspace prefix match and prepend instruc
       env: {}
     })
     assert.equal(launchRes.kind, 'continue')
-    assert.ok(launchRes.event.command.includes(`'--model' 'gemini-4-neon' '--effort' 'high'`))
+    assert.ok(posixScript(launchRes.event.command).includes(`'--model' 'gemini-4-neon' '--effort' 'high'`))
     assert.equal(launchRes.event.env.AGENT_PACK_AGENT, 'cody')
 
     const firstPrompt = await worker.hooks.fire('agent.prompt.before', {
@@ -231,7 +240,10 @@ test('worker hooks rewrite command on workspace prefix match and prepend instruc
     assert.deepEqual(worker.refusals, [])
     await worker.deactivate()
   } finally {
-    process.env.HOME = prevHome
+    for (const [key, value] of Object.entries(prevEnv)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
     rmSync(tmpHome, { recursive: true, force: true })
   }
 })
