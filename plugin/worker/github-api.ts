@@ -207,6 +207,54 @@ export async function createPrivateGitHubRepo(args: {
   }
 }
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+function parsePrNumberFromUrl(url: string): number | null {
+  const m = /\/pull\/(\d+)(?:\/|$|\?)/.exec(url.trim())
+  return m ? Number(m[1]) : null
+}
+
+async function mergePrViaGitHubApi(args: {
+  owner: string
+  repo: string
+  prNumber: number
+  prBranch: string
+  commitSha: string
+  headers: Record<string, string>
+}): Promise<void> {
+  let lastStatus = 0
+  let lastBody = ''
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt > 0) await sleep(1500 * attempt)
+    const mergeResp = await fetch(
+      `https://api.github.com/repos/${args.owner}/${args.repo}/pulls/${args.prNumber}/merge`,
+      {
+        method: 'PUT',
+        headers: args.headers,
+        body: JSON.stringify({
+          merge_method: 'squash',
+          sha: args.commitSha
+        })
+      }
+    )
+    if (mergeResp.ok) {
+      await fetch(
+        `https://api.github.com/repos/${args.owner}/${args.repo}/git/refs/heads/${encodeURIComponent(args.prBranch)}`,
+        { method: 'DELETE', headers: args.headers }
+      ).catch(() => undefined)
+      return
+    }
+    lastStatus = mergeResp.status
+    lastBody = (await mergeResp.text().catch(() => '')).slice(0, 140)
+    if (lastStatus !== 405 && lastStatus !== 409 && lastStatus < 500) {
+      break
+    }
+  }
+  throw new Error(`GitHub PR merge failed (${lastStatus}): ${lastBody}`)
+}
+
 export async function openAndMergePrViaGitHubApi(args: {
   packDir: string
   packUrl: string
@@ -215,6 +263,8 @@ export async function openAndMergePrViaGitHubApi(args: {
   commitSha: string
   title: string
   body: string
+  existingPrNumber?: number
+  existingPrUrl?: string
 }): Promise<{ prUrl: string }> {
   const ownerRepo = parseGitHubOwnerRepo(args.packUrl)
   if (!ownerRepo) {
@@ -225,44 +275,59 @@ export async function openAndMergePrViaGitHubApi(args: {
     throw new Error('gh CLI unavailable and no GitHub git credential found.')
   }
   const headers = githubHeaders(token)
-  const createResp = await fetch(
-    `https://api.github.com/repos/${ownerRepo.owner}/${ownerRepo.repo}/pulls`,
-    {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        title: args.title,
-        body: args.body,
-        head: args.prBranch,
-        base: args.defaultBranch
-      })
+  let prNumber = args.existingPrNumber ?? null
+  let prUrl = args.existingPrUrl ?? ''
+
+  if (!prNumber) {
+    const createResp = await fetch(
+      `https://api.github.com/repos/${ownerRepo.owner}/${ownerRepo.repo}/pulls`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          title: args.title,
+          body: args.body,
+          head: args.prBranch,
+          base: args.defaultBranch
+        })
+      }
+    )
+    if (createResp.ok) {
+      const created = (await createResp.json()) as { number: number; html_url: string }
+      prNumber = created.number
+      prUrl = created.html_url
+    } else if (createResp.status === 422) {
+      // PR may already exist if an earlier create call succeeded before a timeout or merge error.
+      const listResp = await fetch(
+        `https://api.github.com/repos/${ownerRepo.owner}/${ownerRepo.repo}/pulls?head=${encodeURIComponent(`${ownerRepo.owner}:${args.prBranch}`)}&state=open`,
+        { headers }
+      )
+      if (listResp.ok) {
+        const list = (await listResp.json()) as { number: number; html_url: string }[]
+        if (list[0]?.number) {
+          prNumber = list[0].number
+          prUrl = list[0].html_url
+        }
+      }
+      if (!prNumber) {
+        const errBody = await createResp.text().catch(() => '')
+        throw new Error(`GitHub PR create failed (${createResp.status}): ${errBody.slice(0, 140)}`)
+      }
+    } else {
+      const errBody = await createResp.text().catch(() => '')
+      throw new Error(`GitHub PR create failed (${createResp.status}): ${errBody.slice(0, 140)}`)
     }
-  )
-  if (!createResp.ok) {
-    const errBody = await createResp.text().catch(() => '')
-    throw new Error(`GitHub PR create failed (${createResp.status}): ${errBody.slice(0, 140)}`)
   }
-  const created = (await createResp.json()) as { number: number; html_url: string }
-  const mergeResp = await fetch(
-    `https://api.github.com/repos/${ownerRepo.owner}/${ownerRepo.repo}/pulls/${created.number}/merge`,
-    {
-      method: 'PUT',
-      headers,
-      body: JSON.stringify({
-        merge_method: 'squash',
-        sha: args.commitSha
-      })
-    }
-  )
-  if (!mergeResp.ok) {
-    const errBody = await mergeResp.text().catch(() => '')
-    throw new Error(`GitHub PR merge failed (${mergeResp.status}): ${errBody.slice(0, 140)}`)
-  }
-  await fetch(
-    `https://api.github.com/repos/${ownerRepo.owner}/${ownerRepo.repo}/git/refs/heads/${encodeURIComponent(args.prBranch)}`,
-    { method: 'DELETE', headers }
-  ).catch(() => undefined)
-  return { prUrl: created.html_url }
+
+  await mergePrViaGitHubApi({
+    owner: ownerRepo.owner,
+    repo: ownerRepo.repo,
+    prNumber,
+    prBranch: args.prBranch,
+    commitSha: args.commitSha,
+    headers
+  })
+  return { prUrl }
 }
 
 export async function openAndMergeProtectedBranchPr(args: {
@@ -274,6 +339,8 @@ export async function openAndMergeProtectedBranchPr(args: {
   title: string
   body: string
 }): Promise<{ prUrl?: string }> {
+  let createdPrUrl = ''
+  let createdPrNumber: number | null = null
   try {
     const createRes = await execFileAsync(
       'gh',
@@ -291,24 +358,38 @@ export async function openAndMergeProtectedBranchPr(args: {
       ],
       { cwd: args.packDir, timeout: 25_000 }
     )
-    const prUrl = createRes.stdout.trim().split(/\r?\n/).pop()?.trim() || ''
-    await execFileAsync(
-      'gh',
-      [
-        'pr',
-        'merge',
-        prUrl || args.prBranch,
-        '--squash',
-        '--delete-branch',
-        '--match-head-commit',
-        args.commitSha
-      ],
-      { cwd: args.packDir, timeout: 25_000 }
-    )
-    return { prUrl: prUrl || undefined }
+    createdPrUrl = createRes.stdout.trim().split(/\r?\n/).pop()?.trim() || ''
+    createdPrNumber = parsePrNumberFromUrl(createdPrUrl)
+
+    let lastMergeErr: unknown
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt > 0) await sleep(1500 * attempt)
+      try {
+        await execFileAsync(
+          'gh',
+          [
+            'pr',
+            'merge',
+            createdPrUrl || args.prBranch,
+            '--squash',
+            '--delete-branch',
+            '--match-head-commit',
+            args.commitSha
+          ],
+          { cwd: args.packDir, timeout: 25_000 }
+        )
+        return { prUrl: createdPrUrl || undefined }
+      } catch (mergeErr) {
+        lastMergeErr = mergeErr
+      }
+    }
+    throw lastMergeErr
   } catch (ghError) {
     try {
-      return await openAndMergePrViaGitHubApi(args)
+      return await openAndMergePrViaGitHubApi({
+        ...args,
+        ...(createdPrNumber ? { existingPrNumber: createdPrNumber, existingPrUrl: createdPrUrl } : {})
+      })
     } catch (apiError) {
       const ghMsg = ghError instanceof Error ? ghError.message.split('\n')[0] : String(ghError)
       const apiMsg = apiError instanceof Error ? apiError.message.split('\n')[0] : String(apiError)

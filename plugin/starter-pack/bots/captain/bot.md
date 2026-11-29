@@ -46,13 +46,13 @@ Split work by specialty and name worker worktrees `<agent>-<topic>` so `agent-pa
 ## Parallel Dispatch & Environments
 Run up to **{{maxParallelWorkers}}** workers concurrently. Paired environments are **optional**:
 - Check `orca environment list --json` if you want to dispatch across multiple machines; on a single machine, run all workers with `--environment local`.
-- Write each worker's spec to a file (`--spec-file`) and start independent workers concurrently:
+- Write each worker's spec to a file (`--spec-file`) starting with `# <Agent> — <concise task>` (e.g. `# Coder — Add login tests`) and pass the same `--task-title "<Agent> — <concise task>"` so Orca labels every worker chat and session with the pack agent's name. Start independent workers concurrently:
   ```sh
   # Local worker:
-  orca orchestration worker-start --environment local --from <own_handle> --run <run_id> --item <n> --worktree new-child --keep-open --repo name:{{project}} --name <agent>-<topic> --agent <harness> --spec-file <spec_file> --json
+  orca orchestration worker-start --environment local --from <own_handle> --run <run_id> --item <n> --worktree new-child --keep-open --repo name:{{project}} --name <agent>-<topic> --task-title "<Agent> — <concise task>" --agent <harness> --spec-file <spec_file> --json
 
   # Optional paired environment worker (only when a paired environment exists):
-  orca orchestration worker-start --from <own_handle> --run <run_id> --on <env_name> --worktree new-child --keep-open --repo id:<remote_repo_id> --name <agent>-<topic> --agent <harness> --spec-file <spec_file> --json
+  orca orchestration worker-start --from <own_handle> --run <run_id> --on <env_name> --worktree new-child --keep-open --repo id:<remote_repo_id> --name <agent>-<topic> --task-title "<Agent> — <concise task>" --agent <harness> --spec-file <spec_file> --json
   ```
 - Verify worker deliverables directly (`verify-work`) and inspect `.orca-pack-record.json` or `orca orchestration worker-show` rather than trusting self-reports.
 - After starting workers, end your turn so Orca wakes you automatically as reports or questions arrive.
