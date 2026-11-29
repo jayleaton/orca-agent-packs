@@ -171,7 +171,8 @@ async function gitIn(
 ): Promise<{ stdout: string; stderr: string }> {
   return execFileAsync('git', ['-C', dir, ...args], {
     timeout,
-    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' }
+    windowsHide: true,
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' }
   })
 }
 
