@@ -38,13 +38,15 @@ import {
 import {
   findInstalledPackBot,
   findMatchingInstalledBot,
+  findReachablePackBot,
   listInstalledOrcaBots,
   orcaBotsRoots,
   PACK_BOT_SLUG,
   runOrcaCli,
   suggestedProjectBotName,
   syncBotAutomations,
-  syncPackBotToHome
+  syncPackBotToHome,
+  type ReachableOrcaBot
 } from './bot-sync'
 import { slugify, validatePackDir, type LoadedPack, type PackAgent, type PackBot } from './pack-parser'
 import {
@@ -218,6 +220,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let usingStarterFallback = false
   let starterPackDismissed = false
   let packBotOnboardingDismissed = false
+  let packBotOnboardingCompleted = false
+  let reachableBots: ReachableOrcaBot[] = []
+  let reachableBotsLoadedAt = 0
+  let inFlightReachableBots: Promise<void> | null = null
   const workspacesById = new Map<string, WorkspaceRecord>()
   const fleetWorkspacesById = new Map<string, FleetWorkspaceSummary>()
   const projectNamesById = new Map<string, string>()
@@ -503,11 +509,57 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   }
 
+  function markPackBotOnboardingCompleted(): void {
+    if (packBotOnboardingCompleted) return
+    packBotOnboardingCompleted = true
+    void orca.storage.set('packBotOnboardingCompleted', true).catch(() => undefined)
+  }
+
+  async function refreshReachableBots(timeoutMs = 2500): Promise<void> {
+    if (inFlightReachableBots) return inFlightReachableBots
+    if (process.env.ORCA_AGENT_PACKS_SKIP_BOT_CLI === '1') {
+      reachableBots = []
+      reachableBotsLoadedAt = Date.now()
+      return
+    }
+    inFlightReachableBots = (async () => {
+      try {
+        const raw =
+          typeof process.env.ORCA_AGENT_PACKS_BOT_LIST_JSON === 'string'
+            ? process.env.ORCA_AGENT_PACKS_BOT_LIST_JSON
+            : await runOrcaCli(['bot', 'list', '--json'], timeoutMs)
+        const trimmed = raw.trim()
+        if (trimmed) {
+          const parsed = JSON.parse(trimmed) as {
+            ok?: boolean
+            result?: { bots?: ReachableOrcaBot[] }
+          }
+          if (parsed?.ok !== false && Array.isArray(parsed?.result?.bots)) {
+            reachableBots = parsed.result.bots
+            if (findReachablePackBot([], reachableBots)) {
+              markPackBotOnboardingCompleted()
+            }
+          }
+        }
+      } catch {
+        // Orca CLI unavailable or timed out; keep last known reachableBots + sticky completed flag.
+      } finally {
+        reachableBotsLoadedAt = Date.now()
+        inFlightReachableBots = null
+      }
+    })()
+    return inFlightReachableBots
+  }
+
   function buildSnapshot(): PacksSnapshot {
     const agents = listAgents()
     const bots = listBots()
     const installedBots = enrichInstalledBotsWithProjectLinks(listInstalledOrcaBots())
-    const installedPackBot = findInstalledPackBot(installedBots)
+    const installedPackBot = findReachablePackBot(installedBots, reachableBots)
+    if (installedPackBot) {
+      markPackBotOnboardingCompleted()
+    }
+    const packBotInstalled = Boolean(installedPackBot) || packBotOnboardingCompleted
     const packBotPending = Boolean(
       pendingCaptain &&
         (pendingCaptain.templateSlug === PACK_BOT_SLUG || pendingCaptain.templateSlug === 'shipwright')
@@ -553,14 +605,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       bots: bots.map(toBotSummary),
       installedBots,
       packBotOnboarding: {
-        installed: Boolean(installedPackBot),
+        installed: packBotInstalled,
         ...(installedPackBot ? { installedBot: installedPackBot } : {}),
         dismissed: packBotOnboardingDismissed,
         pending: packBotPending,
         templateAvailable: Boolean(
           botsBySlug.get(PACK_BOT_SLUG) || botsBySlug.get('shipwright') || existsSync(resolveStarterPackDir())
         ),
-        hasOtherBots: installedBots.some((b) => !installedPackBot || b.id !== installedPackBot.id)
+        hasOtherBots:
+          installedBots.some((b) => !installedPackBot || b.id !== installedPackBot.id) ||
+          reachableBots.some((b) => !installedPackBot || b.id !== installedPackBot.id)
       },
       projects,
       pendingCaptain,
@@ -1379,15 +1433,17 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   // Restore saved panel selection and onboarding flags.
   try {
-    const [saved, dismissedOnboarding, dismissedStarter] = await Promise.all([
+    const [saved, dismissedOnboarding, completedOnboarding, dismissedStarter] = await Promise.all([
       orca.storage.get('selectedAgentSlug').catch(() => null),
       orca.storage.get('packBotOnboardingDismissed').catch(() => false),
+      orca.storage.get('packBotOnboardingCompleted').catch(() => false),
       orca.storage.get('starterPackDismissed').catch(() => false)
     ])
     if (typeof saved === 'string' && saved.trim()) {
       selectedAgentSlug = saved.trim()
     }
     packBotOnboardingDismissed = dismissedOnboarding === true
+    packBotOnboardingCompleted = completedOnboarding === true
     starterPackDismissed = dismissedStarter === true
   } catch {
     // Ignore storage read failure.
@@ -1743,8 +1799,20 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   })
 
   // Panel RPC bridge.
-  orca.panels.handle('packs.state', () => buildSnapshot())
-  orca.panels.handle('packs.panelOpened', () => {
+  orca.panels.handle('packs.state', async () => {
+    if (reachableBotsLoadedAt === 0) {
+      await refreshReachableBots(2500)
+    } else if (Date.now() - reachableBotsLoadedAt > 15_000) {
+      void refreshReachableBots(2500).then(() => publishSnapshot())
+    }
+    return buildSnapshot()
+  })
+  orca.panels.handle('packs.panelOpened', async () => {
+    if (reachableBotsLoadedAt === 0) {
+      await refreshReachableBots(2500)
+    } else {
+      void refreshReachableBots(2500).then(() => publishSnapshot())
+    }
     void syncIfStale(5_000)
     void refreshWorkspaces(1200).then(() => publishSnapshot())
     scheduleFleetRefresh(100)
@@ -1895,6 +1963,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     await orca.storage.set('packBotOnboardingDismissed', false).catch(() => undefined)
 
     if (existingPackBot) {
+      markPackBotOnboardingCompleted()
       const syncRes = syncPackBotToHome({
         bot: template,
         botHomeDir: existingPackBot.folderPath,
@@ -1907,6 +1976,18 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         snapshot: buildSnapshot(),
         alreadyInstalled: true,
         message: `Pack Bot ("${existingPackBot.name}") is already installed and synced: ${syncRes.message}`
+      }
+    }
+
+    await refreshReachableBots(2500)
+    const remotePackBot = findReachablePackBot([], reachableBots)
+    if (remotePackBot) {
+      markPackBotOnboardingCompleted()
+      publishSnapshot()
+      return {
+        snapshot: buildSnapshot(),
+        alreadyInstalled: true,
+        message: `Pack Bot ("${remotePackBot.name}") is already running on ${remotePackBot.linkedHost ?? 'a paired environment'}.`
       }
     }
 
@@ -2610,6 +2691,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       syncedAt: Date.now()
     })
 
+    if (template.slug === PACK_BOT_SLUG || template.slug === 'shipwright') {
+      markPackBotOnboardingCompleted()
+    }
     refreshPendingCaptainFromDisk()
     const scopeLabel = wanted.projectName ? ` for project ${wanted.projectName}` : ''
     orca.log(`Auto-synced bot "${matched.name}" (${template.slug})${scopeLabel}: ${res.message}`)
@@ -2996,6 +3080,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   // Background warmup (never blocks activate) + periodic multi-device sync + slow Fleet safety refresh.
   startBotsIntentWatcher()
   void refreshWorkspaces()
+  void refreshReachableBots(2500).then(() => publishSnapshot())
   void syncConfiguredPacks().then(() => {
     if (!disposed) {
       void tryAutoSyncPendingIntents()
