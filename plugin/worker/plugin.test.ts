@@ -6,7 +6,7 @@ import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as main from './main'
 import { extractWorkspacePathFromId, matchAgentByLabel } from './main'
 import { loadPackFromDir, parseAgentMarkdown, parseBotMarkdown } from './pack-parser'
-import { packSlugFromUrl, parsePackUrls } from './pack-sync'
+import { packSlugFromUrl, parsePackUrls, syncPackGitRepo } from './pack-sync'
 import { buildPackLaunchCommand } from './shell-builder'
 import {
   loadPackWithOverrides,
@@ -23,6 +23,13 @@ import {
   syncPackBotToHome
 } from './bot-sync'
 import { provisionWorkspaceForAgent } from './workspace-provisioner'
+import {
+  encodeClaudeProjectDirName,
+  formatWorkspaceRecordLogLine,
+  listWorkspaceRecords,
+  observeClaudeSessionApiParams,
+  recordWorkspaceEntry
+} from './workspace-records'
 
 function posixScript(command: string): string {
   const b64 = /FromBase64String\('([A-Za-z0-9+/=]+)'\)/.exec(command)?.[1]
@@ -369,6 +376,162 @@ test('provisions harness-native workspace files for Chat UI mode and keeps git s
     assert.equal(ocCfg.model, 'opencode-go/glm-5.3')
     assert.deepEqual(ocCfg.instructions, ['.opencode/agent-pack-instructions.md'])
     assert.equal(execFileSync('git', ['-C', wsDir, 'status', '--short'], { encoding: 'utf8' }).trim(), '')
+
+    const randy = parseAgentMarkdown(
+      `---\nname: Randy\nharness: codex\nmodel: gpt-5.4\neffort: high\nskills:\n  - diagnose\n---\n\nReview carefully.\n`,
+      'randy',
+      'demo-pack',
+      'https://example.invalid/demo/pack.git'
+    )!
+    const randyRes = provisionWorkspaceForAgent({ workspacePath: wsDir, packDir, agent: randy })
+    assert.equal(randyRes.applied, true)
+    assert.deepEqual(randyRes.envVarsConfigured, ['AGENT_PACK_AGENT', 'AGENT_PACK_NAME', 'AGENT_PACK_REPO'])
+    const codexToml = readFileSync(join(wsDir, '.codex', 'config.toml'), 'utf8')
+    assert.ok(codexToml.includes('model = "gpt-5.4"'))
+    assert.ok(codexToml.includes('model_reasoning_effort = "high"'))
+    assert.ok(codexToml.includes('[shell_environment_policy]'))
+    assert.ok(codexToml.includes('[shell_environment_policy.set]'))
+    assert.ok(codexToml.includes('AGENT_PACK_AGENT = "randy"'))
+    assert.ok(codexToml.includes('AGENT_PACK_NAME = "Randy"'))
+    assert.ok(codexToml.includes('AGENT_PACK_REPO = "demo-pack"'))
+    const wsRecord = JSON.parse(readFileSync(join(wsDir, '.orca-pack-record.json'), 'utf8'))
+    assert.equal(wsRecord.agentSlug, 'randy')
+    assert.equal(wsRecord.harness, 'codex')
+    assert.deepEqual(wsRecord.skills, ['diagnose'])
+    assert.deepEqual(wsRecord.envVarsConfigured, ['AGENT_PACK_AGENT', 'AGENT_PACK_NAME', 'AGENT_PACK_REPO'])
+    assert.equal(execFileSync('git', ['-C', wsDir, 'status', '--short'], { encoding: 'utf8' }).trim(), '')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('records per-workspace state, observes Claude JSONL output_config.effort, and formats log lines', () => {
+  const root = mkdtempSync(join(tmpdir(), 'orca-agent-packs-records-'))
+  try {
+    const homeDir = join(root, 'home')
+    const wsDir = join(root, 'worktrees', 'doug-proof')
+    mkdirSync(join(wsDir, '.claude', 'skills', 'github-git'), { recursive: true })
+    mkdirSync(join(wsDir, '.claude', 'skills', 'diagnose'), { recursive: true })
+    const claudeProjDir = join(homeDir, '.claude', 'projects', encodeClaudeProjectDirName(wsDir))
+    mkdirSync(claudeProjDir, { recursive: true })
+    writeFileSync(
+      join(claudeProjDir, 'session-abc.jsonl'),
+      `${JSON.stringify({ type: 'user', message: 'hi' })}\n${JSON.stringify({
+        type: 'api-request',
+        params: { model: 'claude-opus-5-5', output_config: { effort: 'medium' } }
+      })}\n`
+    )
+
+    const observed = observeClaudeSessionApiParams(wsDir, homeDir)
+    assert.ok(observed)
+    assert.equal(observed.model, 'claude-opus-5-5')
+    assert.equal(observed.effort, 'medium')
+    assert.equal(observed.source, 'claude-jsonl:session-abc.jsonl')
+
+    const saved = recordWorkspaceEntry(
+      {
+        workspaceId: `repo::${wsDir}`,
+        workspaceName: 'doug-proof',
+        workspacePath: wsDir,
+        mode: 'chat-provision',
+        agentSlug: 'doug',
+        agentName: 'Doug',
+        packSlug: 'demo-pack',
+        harness: 'claude',
+        requestedModel: 'claude-opus-5-5',
+        requestedEffort: 'medium',
+        skillsDir: '.claude/skills',
+        skills: ['github-git'],
+        instructionsFile: 'CLAUDE.local.md',
+        envVarsConfigured: ['AGENT_PACK_AGENT', 'AGENT_PACK_NAME', 'AGENT_PACK_REPO']
+      },
+      homeDir
+    )
+    assert.equal(saved.observedModel, 'claude-opus-5-5')
+    assert.equal(saved.observedEffort, 'medium')
+    assert.deepEqual(saved.skills, ['diagnose', 'github-git'])
+
+    const listed = listWorkspaceRecords({ workspacePath: 'doug-proof', home: homeDir })
+    assert.equal(listed.length, 1)
+    assert.equal(listed[0]?.observedEffort, 'medium')
+
+    const logLine = formatWorkspaceRecordLogLine(saved)
+    assert.ok(logLine.startsWith('[agent-packs:record] '))
+    const parsedLine = JSON.parse(logLine.slice('[agent-packs:record] '.length))
+    assert.equal(parsedLine.agent, 'doug')
+    assert.equal(parsedLine.observedEffort, 'medium')
+    assert.deepEqual(parsedLine.skills, ['diagnose', 'github-git'])
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('syncPackGitRepo recovers stranded pack-edit branches into local overrides and syncs default branch', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'orca-agent-packs-sync-recover-'))
+  try {
+    const bareRemote = join(root, 'remote.git')
+    const seedClone = join(root, 'seed')
+    const homeDir = join(root, 'home')
+    mkdirSync(bareRemote, { recursive: true })
+    mkdirSync(homeDir, { recursive: true })
+    execFileSync('git', ['init', '--bare', '-q', bareRemote])
+    execFileSync('git', ['clone', '-q', bareRemote, seedClone])
+    execFileSync('git', ['-C', seedClone, 'config', 'user.name', 'Test User'])
+    execFileSync('git', ['-C', seedClone, 'config', 'user.email', 'test@example.com'])
+    mkdirSync(join(seedClone, 'agents', 'advosary'), { recursive: true })
+    writeFileSync(
+      join(seedClone, 'agents', 'advosary', 'agent.md'),
+      '---\nname: Advosary\nharness: claude\nmodel: claude-opus-5-5\neffort: high\n---\n\nInitial.\n'
+    )
+    execFileSync('git', ['-C', seedClone, 'add', '.'])
+    execFileSync('git', ['-C', seedClone, 'commit', '-q', '-m', 'init'])
+    execFileSync('git', ['-C', seedClone, 'branch', '-M', 'main'])
+    execFileSync('git', ['-C', seedClone, 'push', '-q', '-u', 'origin', 'main'])
+    execFileSync('git', ['--git-dir', bareRemote, 'symbolic-ref', 'HEAD', 'refs/heads/main'])
+
+    // Initial sync clones into ~/.orca-packs/<slug>.
+    const first = await syncPackGitRepo(bareRemote, { home: homeDir })
+    assert.equal(first.recoveryNote, undefined)
+
+    // Simulate an interrupted panel save: clone left on pack-edit/advosary-stuck with unpushed commit.
+    execFileSync('git', ['-C', first.dir, 'config', 'user.name', 'Test User'])
+    execFileSync('git', ['-C', first.dir, 'config', 'user.email', 'test@example.com'])
+    execFileSync('git', ['-C', first.dir, 'checkout', '-q', '-b', 'pack-edit/advosary-stuck'])
+    writeFileSync(
+      join(first.dir, 'agents', 'advosary', 'agent.md'),
+      '---\nname: Advosary\nharness: claude\nmodel: claude-opus-5-5\neffort: xhigh\n---\n\nStranded edit.\n'
+    )
+    execFileSync('git', ['-C', first.dir, 'add', '.'])
+    execFileSync('git', ['-C', first.dir, 'commit', '-q', '-m', 'stranded edit'])
+
+    // Advance remote main independently so fast-forward from pack-edit/* would fail.
+    writeFileSync(join(seedClone, 'README.md'), '# Updated remote\n')
+    execFileSync('git', ['-C', seedClone, 'add', 'README.md'])
+    execFileSync('git', ['-C', seedClone, 'commit', '-q', '-m', 'remote advance'])
+    execFileSync('git', ['-C', seedClone, 'push', '-q', 'origin', 'main'])
+
+    const recovered = await syncPackGitRepo(bareRemote, { home: homeDir })
+    assert.ok(recovered.recoveryNote)
+    assert.ok(recovered.recoveryNote.includes('pack-edit/advosary-stuck'))
+    assert.ok(recovered.recoveryNote.includes('agent:advosary'))
+    assert.equal(
+      execFileSync('git', ['-C', recovered.dir, 'rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf8' }).trim(),
+      'main'
+    )
+    assert.ok(existsSync(join(recovered.dir, 'README.md')))
+    const remainingPackBranches = execFileSync('git', ['-C', recovered.dir, 'branch', '--list', 'pack-edit/*'], {
+      encoding: 'utf8'
+    }).trim()
+    assert.equal(remainingPackBranches, '')
+
+    // Rescued stranded edit is preserved as a local override.
+    const overlaid = loadPackWithOverrides(recovered.dir, recovered.slug, bareRemote, homeDir)
+    assert.equal(overlaid.hasLocalChanges, true)
+    const adv = overlaid.agents.find((a) => a.slug === 'advosary')
+    assert.ok(adv)
+    assert.equal(adv.effort, 'xhigh')
+    assert.equal(adv.instructions, 'Stranded edit.')
+    assert.equal(adv.hasLocalChanges, true)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
