@@ -459,8 +459,40 @@ interface RawBotListResponse {
       name: string
       agent?: string
       paused?: boolean
+      specialty?: string | null
+      server?: {
+        name?: string | null
+        on?: string | null
+      } | null
     }[]
   }
+}
+
+function resolveBotHomeEnvironment(
+  bot: { server?: { name?: string | null; on?: string | null } | null },
+  envList: readonly RawEnvironmentEntry[]
+): string {
+  const raw = (bot.server?.name || bot.server?.on || '').trim()
+  if (!raw || raw.toLowerCase() === 'local') return 'local'
+  const matched = envList.find((e) => e.name.toLowerCase() === raw.toLowerCase())
+  return matched ? matched.name : raw
+}
+
+function resolveWorkerEnv(
+  rawHost: string | null | undefined,
+  ownerEnv: string,
+  localHostName: string,
+  envList: readonly RawEnvironmentEntry[]
+): string {
+  const trimmed = (rawHost ?? '').trim()
+  if (!trimmed || trimmed.toLowerCase() === 'local') {
+    return ownerEnv
+  }
+  if (trimmed.toLowerCase() === localHostName.toLowerCase()) {
+    return 'local'
+  }
+  const matched = envList.find((e) => e.name.toLowerCase() === trimmed.toLowerCase())
+  return matched ? matched.name : trimmed
 }
 
 interface RawBotItemLink {
@@ -578,7 +610,7 @@ export async function collectFleetSnapshot(options: CollectFleetOptions): Promis
   ])
 
   const botsParsed = parseJsonSafe<RawBotListResponse>(botsRaw)?.result?.bots ?? []
-  const workersList =
+  const localWorkersList =
     parseJsonSafe<{ ok?: boolean; result?: { workers?: RawWorkerListEntry[] } }>(workersRaw)?.result
       ?.workers ?? []
   const envList =
@@ -589,9 +621,12 @@ export async function collectFleetSnapshot(options: CollectFleetOptions): Promis
     parseJsonSafe<{ ok?: boolean; result?: { worktrees?: RawWorktreePsEntry[] } }>(localPsRaw)?.result
       ?.worktrees ?? []
 
-  const workerByDispatch = new Map<string, RawWorkerListEntry>()
-  for (const w of workersList) {
-    if (w.dispatchId) workerByDispatch.set(w.dispatchId, w)
+  const botEnvById = new Map<string, string>()
+  const remoteBotEnvs = new Set<string>()
+  for (const bot of botsParsed) {
+    const botEnv = resolveBotHomeEnvironment(bot, envList)
+    botEnvById.set(bot.id, botEnv)
+    if (botEnv !== 'local') remoteBotEnvs.add(botEnv)
   }
 
   // Index live workspaces by id, path, and lowercase worktree basename for fast joins & thread opening.
@@ -613,17 +648,30 @@ export async function collectFleetSnapshot(options: CollectFleetOptions): Promis
     }
   }
 
-  // Query remote environments in parallel for health + plugin records + pack SHA drift + worktree ps.
+  // Query remote environments in parallel for health + plugin records + pack SHA drift + worktree ps + remote bot worker-lists.
+  const remoteEnvNamesToCheck = [...envList]
+  for (const botEnv of remoteBotEnvs) {
+    if (!remoteEnvNamesToCheck.some((e) => e.name.toLowerCase() === botEnv.toLowerCase())) {
+      remoteEnvNamesToCheck.push({ id: botEnv, name: botEnv })
+    }
+  }
+
   const remoteHealthResults = await Promise.all(
-    envList.map(async (env) => {
-      const [statusOut, logsOut, psOut] = await Promise.all([
+    remoteEnvNamesToCheck.map(async (env) => {
+      const isBotHost = [...remoteBotEnvs].some((e) => e.toLowerCase() === env.name.toLowerCase())
+      const [statusOut, logsOut, psOut, remoteWorkersOut] = await Promise.all([
         runOrca(['status', '--environment', env.name, '--json'], 3500).catch((err) =>
           JSON.stringify({ ok: false, error: { message: err instanceof Error ? err.message : String(err) } })
         ),
         runOrca(['plugin', 'logs', 'local.agent-packs', '--environment', env.name, '--json'], 3500).catch(
           () => ''
         ),
-        runOrca(['worktree', 'ps', '--environment', env.name, '--json'], 3500).catch(() => '')
+        runOrca(['worktree', 'ps', '--environment', env.name, '--json'], 3500).catch(() => ''),
+        isBotHost
+          ? runOrca(['orchestration', 'worker-list', '--include-remote', '--environment', env.name, '--json'], 4000).catch(
+              () => ''
+            )
+          : Promise.resolve('')
       ])
       const statusParsed = parseJsonSafe<RawStatusResponse & { error?: { message?: string } }>(statusOut)
       const logsParsed = parseJsonSafe<{
@@ -633,6 +681,9 @@ export async function collectFleetSnapshot(options: CollectFleetOptions): Promis
       const psList =
         parseJsonSafe<{ ok?: boolean; result?: { worktrees?: RawWorktreePsEntry[] } }>(psOut)?.result
           ?.worktrees ?? []
+      const remoteWorkers =
+        parseJsonSafe<{ ok?: boolean; result?: { workers?: RawWorkerListEntry[] } }>(remoteWorkersOut)?.result
+          ?.workers ?? []
       const logLines = logsParsed?.result?.lines ?? logsParsed?.result?.entries ?? []
       const { records, packCommits } = parseRemotePluginLogs(logLines)
       return {
@@ -642,10 +693,54 @@ export async function collectFleetSnapshot(options: CollectFleetOptions): Promis
         error: statusParsed?.ok === false ? statusParsed.error?.message : undefined,
         records,
         packCommits,
-        psList
+        psList,
+        remoteWorkers
       }
     })
   )
+
+  interface IndexedWorkerEntry {
+    entry: RawWorkerListEntry
+    sourceEnv: string
+    resolvedEnv: string
+  }
+
+  const workersWithSource: IndexedWorkerEntry[] = []
+  const workerByDispatch = new Map<string, IndexedWorkerEntry>()
+  function addIndexedWorkers(entries: readonly RawWorkerListEntry[], sourceEnv: string): void {
+    for (const entry of entries) {
+      if (!entry.dispatchId) continue
+      const resolvedEnv = resolveWorkerEnv(entry.host, sourceEnv, localHostName, envList)
+      const wrapped: IndexedWorkerEntry = { entry, sourceEnv, resolvedEnv }
+      const existing = workerByDispatch.get(entry.dispatchId)
+      if (!existing) {
+        workerByDispatch.set(entry.dispatchId, wrapped)
+        workersWithSource.push(wrapped)
+      } else {
+        const isFreshLive =
+          entry.terminalState === 'active' ||
+          entry.liveness === 'live' ||
+          entry.state === 'running' ||
+          entry.state === 'working'
+        const wasLive =
+          existing.entry.terminalState === 'active' ||
+          existing.entry.liveness === 'live' ||
+          existing.entry.state === 'running' ||
+          existing.entry.state === 'working'
+        if (isFreshLive && !wasLive) {
+          workerByDispatch.set(entry.dispatchId, wrapped)
+          const idx = workersWithSource.findIndex((item) => item.entry.dispatchId === entry.dispatchId)
+          if (idx >= 0) workersWithSource[idx] = wrapped
+        }
+      }
+    }
+  }
+  addIndexedWorkers(localWorkersList, 'local')
+  for (const remote of remoteHealthResults) {
+    if (remote.remoteWorkers.length > 0) {
+      addIndexedWorkers(remote.remoteWorkers, remote.env.name)
+    }
+  }
 
   // Index `orca worktree ps` entries across local and paired environments for real agent status & harness.
   const psByWorktreeId = new Map<string, RawWorktreePsEntry>()
@@ -721,14 +816,16 @@ export async function collectFleetSnapshot(options: CollectFleetOptions): Promis
   }
 
   function bumpHostRunning(host: string): void {
-    runningByHost.set(host, (runningByHost.get(host) ?? 0) + 1)
+    const key = host.toLowerCase()
+    runningByHost.set(key, (runningByHost.get(key) ?? 0) + 1)
   }
 
   const botDataList = await Promise.all(
     botsParsed.map(async (bot) => {
-      const itemsOut = await runOrca(['bot', 'item', 'list', '--bot', bot.name, '--all', '--json'], 4000).catch(
-        () => ''
-      )
+      const botEnv = botEnvById.get(bot.id) ?? 'local'
+      const listArgs = ['bot', 'item', 'list', '--bot', bot.name, '--all', '--json']
+      if (botEnv !== 'local') listArgs.push('--environment', botEnv)
+      const itemsOut = await runOrca(listArgs, 4000).catch(() => '')
       const itemsParsed =
         parseJsonSafe<{ ok?: boolean; result?: { items?: RawBotItem[] } }>(itemsOut)?.result?.items ?? []
 
@@ -738,9 +835,9 @@ export async function collectFleetSnapshot(options: CollectFleetOptions): Promis
         itemsParsed
           .filter((it) => it.status === 'needs_you')
           .map(async (it) => {
-            const showOut = await runOrca(['bot', 'item', 'show', String(it.number), '--json'], 3500).catch(
-              () => ''
-            )
+            const showArgs = ['bot', 'item', 'show', String(it.number), '--json']
+            if (botEnv !== 'local') showArgs.push('--environment', botEnv)
+            const showOut = await runOrca(showArgs, 3500).catch(() => '')
             const showParsed = parseJsonSafe<RawBotItemShowResponse>(showOut)
             const events = showParsed?.result?.events ?? []
             const targetEvent =
@@ -761,20 +858,32 @@ export async function collectFleetSnapshot(options: CollectFleetOptions): Promis
               source: 'bot-item',
               itemNumber: it.number,
               botName: bot.name,
-              environment: 'local',
+              environment: botEnv,
               prompt: promptText,
               ...(ask?.context ? { context: ask.context } : {}),
               options: optionsList
             })
           })
       )
-      return { bot, items: itemsParsed, askDetailsByNumber }
+      return { bot, botEnv, items: itemsParsed, askDetailsByNumber }
     })
   )
 
-  // Gather visible dispatch IDs (active/recent/open) to fetch actual launched harness/model/effort via `worker-show`.
-  const dispatchesToInspect = new Map<string, string>() // dispatchId -> envName
+  // Pre-collect all linked dispatch IDs across every bot before rendering unlinked workers
+  // so one bot's linked worker is never misclassified as an unlinked worker under an earlier bot.
   for (const { items } of botDataList) {
+    for (const item of items) {
+      for (const link of item.links ?? []) {
+        if (link.kind === 'dispatch' && link.ref) {
+          linkedDispatchIds.add(link.ref)
+        }
+      }
+    }
+  }
+
+  // Gather visible dispatch IDs (active/recent/open) to fetch actual launched harness/model/effort via `worker-show`.
+  const dispatchesToInspect = new Map<string, { primaryEnv: string; fallbackEnv?: string }>()
+  for (const { botEnv, items } of botDataList) {
     for (const item of items) {
       const isClosed = item.status === 'done' || item.status === 'canceled'
       const closedToday = Boolean(item.closedAt && item.closedAt >= todayStart)
@@ -785,14 +894,19 @@ export async function collectFleetSnapshot(options: CollectFleetOptions): Promis
       for (const link of item.links ?? []) {
         if (link.kind !== 'dispatch' || !link.ref) continue
         const liveW = workerByDispatch.get(link.ref)
-        const envName = link.host || (liveW?.host && liveW.host !== 'local' ? liveW.host : 'local')
+        const envName = link.host
+          ? resolveWorkerEnv(link.host, botEnv, localHostName, envList)
+          : (liveW?.resolvedEnv ?? botEnv)
         if (dispatchesToInspect.size < 24 && !dispatchesToInspect.has(link.ref)) {
-          dispatchesToInspect.set(link.ref, envName)
+          dispatchesToInspect.set(link.ref, {
+            primaryEnv: envName,
+            ...(botEnv !== envName ? { fallbackEnv: botEnv } : {})
+          })
         }
       }
     }
   }
-  for (const w of workersList) {
+  for (const { entry: w, sourceEnv, resolvedEnv } of workersWithSource) {
     if (!w.dispatchId || dispatchesToInspect.has(w.dispatchId) || dispatchesToInspect.size >= 24) continue
     const isRetainedOrActive =
       w.terminalState === 'active' ||
@@ -801,26 +915,40 @@ export async function collectFleetSnapshot(options: CollectFleetOptions): Promis
       w.state === 'running' ||
       w.state === 'working'
     if (isRetainedOrActive) {
-      dispatchesToInspect.set(w.dispatchId, w.host && w.host !== 'local' ? w.host : 'local')
+      dispatchesToInspect.set(w.dispatchId, {
+        primaryEnv: resolvedEnv,
+        ...(sourceEnv !== resolvedEnv ? { fallbackEnv: sourceEnv } : {})
+      })
     }
   }
 
   const workerShowByDispatch = new Map<string, NonNullable<RawWorkerShowResponse['result']>>()
   await Promise.all(
-    [...dispatchesToInspect.entries()].map(async ([dispatchId, envName]) => {
-      const cliArgs = ['orchestration', 'worker-show', '--dispatch', dispatchId, '--json', '--full']
-      if (envName && envName !== 'local') {
-        cliArgs.push('--environment', envName)
+    [...dispatchesToInspect.entries()].map(async ([dispatchId, target]) => {
+      const tryShow = async (envName: string): Promise<RawWorkerShowResponse['result'] | null> => {
+        const cliArgs = ['orchestration', 'worker-show', '--dispatch', dispatchId, '--json', '--full']
+        if (envName && envName !== 'local') {
+          cliArgs.push('--environment', envName)
+        }
+        const out = await runOrca(cliArgs, 3000).catch(() => '')
+        const parsed = parseJsonSafe<RawWorkerShowResponse>(out)
+        return parsed?.ok !== false && parsed?.result ? parsed.result : null
       }
-      const out = await runOrca(cliArgs, 3000).catch(() => '')
-      const parsed = parseJsonSafe<RawWorkerShowResponse>(out)
-      if (parsed?.ok !== false && parsed?.result) {
-        workerShowByDispatch.set(dispatchId, parsed.result)
+      const primaryRes = await tryShow(target.primaryEnv)
+      if (primaryRes) {
+        workerShowByDispatch.set(dispatchId, primaryRes)
+      } else if (target.fallbackEnv) {
+        const fallbackRes = await tryShow(target.fallbackEnv)
+        if (fallbackRes) {
+          workerShowByDispatch.set(dispatchId, fallbackRes)
+        }
       }
     })
   )
 
-  for (const { bot, items, askDetailsByNumber } of botDataList) {
+  const attachedUnlinkedEnvs = new Set<string>()
+  for (const { bot, botEnv, items, askDetailsByNumber } of botDataList) {
+    const botHostDisplay = botEnv === 'local' ? localHostName : botEnv
     const installed = options.installedBots.find(
       (ib) => ib.id === bot.id || ib.name.toLowerCase() === bot.name.toLowerCase()
     )
@@ -846,19 +974,21 @@ export async function collectFleetSnapshot(options: CollectFleetOptions): Promis
       }
 
       if (item.wait?.text && looksLikeQuotaWarning(item.wait.text)) {
-        addQuotaWarning(`${bot.name} #${item.number}`, item.wait.text, localHostName)
+        addQuotaWarning(`${bot.name} #${item.number}`, item.wait.text, botHostDisplay)
       }
       if (item.question?.text && looksLikeQuotaWarning(item.question.text)) {
-        addQuotaWarning(`${bot.name} #${item.number}`, item.question.text, localHostName)
+        addQuotaWarning(`${bot.name} #${item.number}`, item.question.text, botHostDisplay)
       }
 
       const itemWorkers: FleetWorkerRow[] = []
       for (const link of item.links ?? []) {
         if (link.kind !== 'dispatch' || !link.ref) continue
-        linkedDispatchIds.add(link.ref)
-        const liveW = workerByDispatch.get(link.ref)
+        const indexedW = workerByDispatch.get(link.ref)
+        const liveW = indexedW?.entry
         const show = workerShowByDispatch.get(link.ref)
-        const envName = link.host || (liveW?.host && liveW.host !== 'local' ? liveW.host : 'local')
+        const envName = link.host
+          ? resolveWorkerEnv(link.host, botEnv, localHostName, envList)
+          : (indexedW?.resolvedEnv ?? botEnv)
         const hostDisplay = envName === 'local' ? localHostName : envName
         const showWorktreeId = show?.worker?.worktreeId ?? undefined
         const worktreeName = inferWorktreeNameFromTitle(link.title, liveW?.workspace ?? showWorktreeId)
@@ -955,7 +1085,7 @@ export async function collectFleetSnapshot(options: CollectFleetOptions): Promis
         number: item.number,
         title: item.title,
         status: item.status,
-        environment: 'local',
+        environment: botEnv,
         botName: bot.name,
         ...(item.wait?.text ? { waitNote: item.wait.text } : {}),
         ...(gate ? { gate } : {}),
@@ -965,85 +1095,91 @@ export async function collectFleetSnapshot(options: CollectFleetOptions): Promis
       })
     }
 
-    // Include active/retained unlinked workers so direct orchestration starts also show up.
+    // Include active/retained unlinked workers for this bot's home environment once per host.
     const unlinkedWorkers: FleetWorkerRow[] = []
-    for (const w of workersList) {
-      if (linkedDispatchIds.has(w.dispatchId)) continue
-      const isRetainedOrActive =
-        w.terminalState === 'active' ||
-        w.terminalState === 'retained' ||
-        w.liveness === 'live' ||
-        w.state === 'running' ||
-        w.state === 'working'
-      if (!isRetainedOrActive) continue
-      const show = workerShowByDispatch.get(w.dispatchId)
-      const envName = w.host && w.host !== 'local' ? w.host : 'local'
-      const hostDisplay = envName === 'local' ? localHostName : envName
-      const rawWsId = w.workspace ?? show?.worker?.worktreeId ?? undefined
-      const worktreeName = inferWorktreeNameFromTitle(null, rawWsId)
-      const wsPath = rawWsId?.includes('::')
-        ? rawWsId.slice(rawWsId.indexOf('::') + 2)
-        : undefined
-      const matchedWs =
-        (rawWsId ? wsById.get(rawWsId) : undefined) ??
-        wsByNameHost.get(`${envName === 'local' ? 'local' : 'remote'}:${worktreeName.toLowerCase()}`) ??
-        wsByNameHost.get(`any:${worktreeName.toLowerCase()}`)
-      const psEntry = lookupPs(matchedWs?.id ?? rawWsId, worktreeName, envName)
-      const inferredAgent = inferAgentSlugFromName(worktreeName, options.agents)
-      const rec = lookupRecord(worktreeName, matchedWs?.path ?? wsPath, hostDisplay)
-      const agentSlug = rec?.agentSlug ?? inferredAgent.slug
-      const packAgentMatch = options.agents.find((a) => a.slug === agentSlug)
-      const agentName =
-        packAgentMatch?.name ??
-        (rec?.agentName && rec.agentName !== rec.agentSlug ? rec.agentName : undefined) ??
-        inferredAgent.name
-      const actual = resolveActualLaunchInfo({
-        packAgent: packAgentMatch,
-        rec,
-        show,
-        ps: psEntry
-      })
-      const state = resolveWorkerState({
-        rawState: w.state,
-        liveness: w.liveness,
-        attention: w.attention,
-        show,
-        ps: psEntry
-      })
-      if (state === 'running') {
-        botActiveWorkers += 1
-        bumpHostRunning(hostDisplay)
+    if (!attachedUnlinkedEnvs.has(botEnv.toLowerCase())) {
+      for (const { entry: w, sourceEnv, resolvedEnv } of workersWithSource) {
+        if (sourceEnv.toLowerCase() !== botEnv.toLowerCase()) continue
+        if (linkedDispatchIds.has(w.dispatchId)) continue
+        const isRetainedOrActive =
+          w.terminalState === 'active' ||
+          w.terminalState === 'retained' ||
+          w.liveness === 'live' ||
+          w.state === 'running' ||
+          w.state === 'working'
+        if (!isRetainedOrActive) continue
+        const show = workerShowByDispatch.get(w.dispatchId)
+        const envName = resolvedEnv
+        const hostDisplay = envName === 'local' ? localHostName : envName
+        const rawWsId = w.workspace ?? show?.worker?.worktreeId ?? undefined
+        const worktreeName = inferWorktreeNameFromTitle(null, rawWsId)
+        const wsPath = rawWsId?.includes('::')
+          ? rawWsId.slice(rawWsId.indexOf('::') + 2)
+          : undefined
+        const matchedWs =
+          (rawWsId ? wsById.get(rawWsId) : undefined) ??
+          wsByNameHost.get(`${envName === 'local' ? 'local' : 'remote'}:${worktreeName.toLowerCase()}`) ??
+          wsByNameHost.get(`any:${worktreeName.toLowerCase()}`)
+        const psEntry = lookupPs(matchedWs?.id ?? rawWsId, worktreeName, envName)
+        const inferredAgent = inferAgentSlugFromName(worktreeName, options.agents)
+        const rec = lookupRecord(worktreeName, matchedWs?.path ?? wsPath, hostDisplay)
+        const agentSlug = rec?.agentSlug ?? inferredAgent.slug
+        const packAgentMatch = options.agents.find((a) => a.slug === agentSlug)
+        const agentName =
+          packAgentMatch?.name ??
+          (rec?.agentName && rec.agentName !== rec.agentSlug ? rec.agentName : undefined) ??
+          inferredAgent.name
+        const actual = resolveActualLaunchInfo({
+          packAgent: packAgentMatch,
+          rec,
+          show,
+          ps: psEntry
+        })
+        const state = resolveWorkerState({
+          rawState: w.state,
+          liveness: w.liveness,
+          attention: w.attention,
+          show,
+          ps: psEntry
+        })
+        if (state === 'running') {
+          botActiveWorkers += 1
+          bumpHostRunning(hostDisplay)
+        }
+        unlinkedWorkers.push({
+          id: w.dispatchId,
+          dispatchId: w.dispatchId,
+          agentSlug,
+          agentName,
+          ...(actual.harness ? { harness: actual.harness } : {}),
+          worktreeName,
+          ...(matchedWs?.id || rawWsId ? { workspaceId: matchedWs?.id ?? rawWsId } : {}),
+          ...(matchedWs?.path || wsPath ? { workspacePath: matchedWs?.path ?? wsPath } : {}),
+          ...(w.terminal ? { terminalId: w.terminal } : {}),
+          host: hostDisplay,
+          environment: envName,
+          state,
+          ...(actual.model ? { model: actual.model } : {}),
+          ...(actual.effort ? { effort: actual.effort } : {}),
+          ...(actual.observedSource ? { observedSource: actual.observedSource } : {}),
+          actualSource: actual.actualSource,
+          ...(actual.configuredHarness ? { configuredHarness: actual.configuredHarness } : {}),
+          ...(actual.configuredModel ? { configuredModel: actual.configuredModel } : {}),
+          ...(actual.configuredEffort ? { configuredEffort: actual.configuredEffort } : {}),
+          ...(actual.mismatchWarning ? { mismatchWarning: actual.mismatchWarning } : {})
+        })
       }
-      unlinkedWorkers.push({
-        id: w.dispatchId,
-        dispatchId: w.dispatchId,
-        agentSlug,
-        agentName,
-        ...(actual.harness ? { harness: actual.harness } : {}),
-        worktreeName,
-        ...(matchedWs?.id || rawWsId ? { workspaceId: matchedWs?.id ?? rawWsId } : {}),
-        ...(matchedWs?.path || wsPath ? { workspacePath: matchedWs?.path ?? wsPath } : {}),
-        ...(w.terminal ? { terminalId: w.terminal } : {}),
-        host: hostDisplay,
-        environment: envName,
-        state,
-        ...(actual.model ? { model: actual.model } : {}),
-        ...(actual.effort ? { effort: actual.effort } : {}),
-        ...(actual.observedSource ? { observedSource: actual.observedSource } : {}),
-        actualSource: actual.actualSource,
-        ...(actual.configuredHarness ? { configuredHarness: actual.configuredHarness } : {}),
-        ...(actual.configuredModel ? { configuredModel: actual.configuredModel } : {}),
-        ...(actual.configuredEffort ? { configuredEffort: actual.configuredEffort } : {}),
-        ...(actual.mismatchWarning ? { mismatchWarning: actual.mismatchWarning } : {})
-      })
+      if (unlinkedWorkers.length > 0) {
+        attachedUnlinkedEnvs.add(botEnv.toLowerCase())
+      }
     }
 
-    if (unlinkedWorkers.length > 0 && botGroups.length === 0) {
+    if (unlinkedWorkers.length > 0) {
       itemGroups.push({
         uid: `direct:${bot.id}`,
         title: 'Direct orchestration workers',
         status: unlinkedWorkers.some((w) => w.state === 'running') ? 'in_progress' : 'done',
-        environment: 'local',
+        environment: botEnv,
         botName: bot.name,
         workers: unlinkedWorkers,
         updatedAt: nowMs
@@ -1065,8 +1201,8 @@ export async function collectFleetSnapshot(options: CollectFleetOptions): Promis
       botId: bot.id,
       botName: bot.name,
       ...(installed?.syncedProject ? { projectName: installed.syncedProject } : {}),
-      host: localHostName,
-      environment: 'local',
+      host: botHostDisplay,
+      environment: botEnv,
       activeWorkers: botActiveWorkers,
       maxParallelWorkers: maxParallel,
       items: itemGroups
@@ -1083,7 +1219,7 @@ export async function collectFleetSnapshot(options: CollectFleetOptions): Promis
       isLocal: true,
       reachable: localStatus?.ok !== false,
       orcaWindowOpen: localStatus?.result?.app?.desktopWindowStatus === 'available',
-      runningWorkers: runningByHost.get(localHostName) ?? 0,
+      runningWorkers: runningByHost.get(localHostName.toLowerCase()) ?? 0,
       maxSlots: defaultMaxSlots,
       localhostOnlyWarning: localListen.localhostOnly,
       listenSummary: localListen.summary,
@@ -1100,7 +1236,7 @@ export async function collectFleetSnapshot(options: CollectFleetOptions): Promis
       isLocal: false,
       reachable: remote.reachable,
       orcaWindowOpen: remote.orcaWindowOpen,
-      runningWorkers: runningByHost.get(remote.env.name) ?? 0,
+      runningWorkers: runningByHost.get(remote.env.name.toLowerCase()) ?? 0,
       maxSlots: defaultMaxSlots,
       ...(remotePrimarySha ? { packCommitSha: remotePrimarySha } : {}),
       ...(remote.error ? { error: remote.error } : {})
@@ -1340,32 +1476,37 @@ export async function resolveFleetGate(args: {
     // Outside a bot chat (e.g. plugin worker), Orca restricts `bot item comment` to bots;
     // deliver the owner's decision directly to the bot's orchestration inbox so the bot updates the item.
     if (req.botName && /Only a bot writes items|from one of its own chats/i.test(parsed.error?.message ?? '')) {
-      const termListOut = await runOrca(['terminal', 'list', '--json'], 3500).catch(() => '')
+      const termListArgs = ['terminal', 'list', '--json']
+      if (req.environment && req.environment !== 'local') {
+        termListArgs.push('--environment', req.environment)
+      }
+      const termListOut = await runOrca(termListArgs, 3500).catch(() => '')
       const termParsed = parseJsonSafe<{ result?: { terminals?: { handle?: string }[] } }>(termListOut)
-      const senderHandle = termParsed?.result?.terminals?.[0]?.handle
-      if (senderHandle) {
-        const sendArgs = [
-          'orchestration',
-          'send',
-          '--from',
-          senderHandle,
-          '--to',
-          `bot:${req.botName}`,
-          '--type',
-          'handoff',
-          '--subject',
-          `Owner answer for item #${req.itemNumber}`,
-          '--body',
-          `Owner answered Needs-you item #${req.itemNumber} from the Fleet panel: "${answer}". Please record this answer on item #${req.itemNumber} and proceed accordingly.`,
-          '--json'
-        ]
-        const sendOut = await runOrca(sendArgs, 6000)
-        const sendParsed = parseJsonSafe<{ ok?: boolean; error?: { message?: string } }>(sendOut)
-        if (!sendParsed || sendParsed.ok !== false) {
-          return {
-            resolved: true,
-            message: `Delivered answer "${answer}" to ${req.botName} for item #${req.itemNumber}.`
-          }
+      const senderHandle = termParsed?.result?.terminals?.[0]?.handle ?? 'plugin:local.agent-packs'
+      const sendArgs = [
+        'orchestration',
+        'send',
+        '--from',
+        senderHandle,
+        '--to',
+        `bot:${req.botName}`,
+        '--type',
+        'handoff',
+        '--subject',
+        `Owner answer for item #${req.itemNumber}`,
+        '--body',
+        `Owner answered Needs-you item #${req.itemNumber} from the Fleet panel: "${answer}". Please record this answer on item #${req.itemNumber} and proceed accordingly.`,
+        '--json'
+      ]
+      if (req.environment && req.environment !== 'local') {
+        sendArgs.push('--environment', req.environment)
+      }
+      const sendOut = await runOrca(sendArgs, 6000)
+      const sendParsed = parseJsonSafe<{ ok?: boolean; error?: { message?: string } }>(sendOut)
+      if (!sendParsed || sendParsed.ok !== false) {
+        return {
+          resolved: true,
+          message: `Delivered answer "${answer}" to ${req.botName} for item #${req.itemNumber}.`
         }
       }
     }
