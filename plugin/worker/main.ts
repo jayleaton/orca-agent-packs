@@ -12,7 +12,9 @@ import type {
 import {
   findMatchingInstalledBot,
   listInstalledOrcaBots,
+  orcaBotsRoot,
   suggestedProjectBotName,
+  syncBotAutomations,
   syncPackBotToHome
 } from './bot-sync'
 import { slugify, type LoadedPack, type PackAgent, type PackBot } from './pack-parser'
@@ -199,19 +201,33 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   }
 
+  function isBotFolderWorkspace(workspaceId?: string, wsPath?: string): boolean {
+    if (workspaceId && workspaceId.startsWith('folder:')) {
+      const folderPath = workspaceId.slice('folder:'.length)
+      if (folderPath.startsWith(orcaBotsRoot())) return true
+    }
+    if (wsPath && wsPath.startsWith(orcaBotsRoot())) return true
+    return false
+  }
+
   function resolveActiveProjectName(workspaceId?: string): string | undefined {
     if (!workspaceId) return undefined
+    if (isBotFolderWorkspace(workspaceId)) return undefined
     const sep = workspaceId.indexOf('::')
     if (sep > 0) {
       const repoId = workspaceId.slice(0, sep)
       const known = projectNamesById.get(repoId)
       if (known) return known
       const wsPath = workspaceId.slice(sep + 2)
+      if (isBotFolderWorkspace(workspaceId, wsPath)) return undefined
       const base = basename(wsPath)
       if (base) return base
     }
     const ws = workspacesById.get(workspaceId)
-    if (ws?.path) return basename(ws.path)
+    if (ws?.path) {
+      if (isBotFolderWorkspace(workspaceId, ws.path)) return undefined
+      return basename(ws.path)
+    }
     return undefined
   }
 
@@ -996,14 +1012,17 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
     const ctx = await orca.host.call('workspace.readContext').catch(() => null)
     const wsId = ctx?.workspaceId ?? activeContext?.workspaceId
-    const wsPath =
+    const rawWsPath =
       (wsId ? workspacesById.get(wsId)?.path : undefined) ??
       extractWorkspacePathFromId(wsId) ??
       undefined
+    if (isBotFolderWorkspace(wsId, rawWsPath)) {
+      return {}
+    }
     const projName = resolveActiveProjectName(wsId) ?? ctx?.displayName ?? activeContext?.displayName
     return {
       ...(projName ? { projectName: projName } : {}),
-      ...(wsPath ? { repoPath: wsPath } : {})
+      ...(rawWsPath ? { repoPath: rawWsPath } : {})
     }
   }
 
@@ -1040,14 +1059,49 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
     }
 
+    // Preserve previous project scope if user triggers sync while focused on the bot's own chat.
+    let effectiveProject = proj.projectName
+      ? { name: proj.projectName, path: proj.repoPath }
+      : undefined
+    if (!effectiveProject && target.syncedProject) {
+      const resolvedPrev = await resolveProjectContext(target.syncedProject)
+      effectiveProject = {
+        name: target.syncedProject,
+        ...(resolvedPrev.repoPath ? { path: resolvedPrev.repoPath } : {})
+      }
+    }
+
     const res = syncPackBotToHome({
       bot,
       botHomeDir: target.folderPath,
       botName: target.name,
       packDir,
-      project: proj.projectName ? { name: proj.projectName, path: proj.repoPath } : undefined
+      project: effectiveProject,
+      agents: listAgents()
     })
-    orca.log(res.message)
+    const autoRes = await syncBotAutomations({
+      bot,
+      botName: target.name,
+      botId: target.id,
+      botAgent: target.agent,
+      project: effectiveProject
+    })
+    const extraParts: string[] = []
+    if (autoRes.created.length > 0) {
+      extraParts.push(`Registered automation(s): ${autoRes.created.join(', ')}`)
+    }
+    if (autoRes.updated.length > 0) {
+      extraParts.push(`Updated automation(s): ${autoRes.updated.join(', ')}`)
+    }
+    if (autoRes.existing.length > 0 && autoRes.created.length === 0 && autoRes.updated.length === 0) {
+      extraParts.push(`${autoRes.existing.length} automation(s) up to date`)
+    }
+    if (autoRes.warnings.length > 0) {
+      extraParts.push(`Automation warning: ${autoRes.warnings[0]}`)
+    }
+    const message = extraParts.length > 0 ? `${res.message} ${extraParts.join('. ')}.` : res.message
+
+    orca.log(message)
     publishSnapshot()
     return {
       snapshot: buildSnapshot(),
@@ -1055,7 +1109,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       suggestedName: target.name,
       harness: bot.harness,
       botFolder: target.folderPath,
-      message: res.message
+      automationsCreated: autoRes.created.length,
+      automationsUpdated: autoRes.updated.length,
+      message
     }
   }
 

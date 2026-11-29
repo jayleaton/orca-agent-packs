@@ -16,7 +16,12 @@ import {
   serializeAgentMarkdown,
   serializeBotMarkdown
 } from './pack-writer'
-import { listInstalledOrcaBots, syncPackBotToHome } from './bot-sync'
+import {
+  findMatchingInstalledBot,
+  listInstalledOrcaBots,
+  syncBotAutomations,
+  syncPackBotToHome
+} from './bot-sync'
 import { provisionWorkspaceForAgent } from './workspace-provisioner'
 
 function posixScript(command: string): string {
@@ -432,11 +437,11 @@ test('parses, serializes, saves, and syncs pack bots into Orca bot home folders'
         {
           name: 'Captain sweep',
           schedule: '0 */2 * * *',
-          prompt: 'Sweep active workers.',
-          enabled: false
+          prompt: 'Sweep active workers for {{project}}.',
+          enabled: true
         }
       ],
-      soul: 'You are Captain for {{project}}.'
+      soul: 'You are Captain for {{project}}.\n\n## Roster\n{{agentRoster}}'
     })
     const parsed = parseBotMarkdown(md, 'captain', 'demo-pack', 'https://example.invalid/pack.git')
     assert.ok(parsed)
@@ -456,29 +461,106 @@ test('parses, serializes, saves, and syncs pack bots into Orca bot home folders'
     mkdirSync(botHome, { recursive: true })
     writeFileSync(
       join(botHome, 'bot.json'),
-      JSON.stringify({ id: 'bot-1', name: 'Captain (orca-agent-packs)', agent: 'claude' })
+      JSON.stringify({ id: 'bot-1', name: 'Orca', agent: 'claude' })
     )
     writeFileSync(join(botHome, 'MEMORY.md'), '# Memory\n- Keep existing memory.\n')
 
     const installed = listInstalledOrcaBots(homeDir)
     assert.equal(installed.length, 1)
-    assert.equal(installed[0]?.name, 'Captain (orca-agent-packs)')
+    assert.equal(installed[0]?.name, 'Orca')
+    // Matches JJ's renamed bot via folder prefix without requiring a name match.
+    assert.equal(findMatchingInstalledBot(installed, parsed, 'orca-agent-packs')?.id, 'bot-1')
+
+    const rosterAgents = [
+      parseAgentMarkdown(
+        '---\nname: Cody\ndescription: Code and GUI\nharness: antigravity\nmodel: gemini-4-neon\neffort: high\n---\n',
+        'cody',
+        'demo-pack',
+        'https://example.invalid/pack.git'
+      )!,
+      parseAgentMarkdown(
+        '---\nname: Doug\ndescription: Complex implementation\nharness: claude\nmodel: claude-opus-5-5\neffort: medium\n---\n',
+        'doug',
+        'demo-pack',
+        'https://example.invalid/pack.git'
+      )!
+    ]
 
     const synced = syncPackBotToHome({
       bot: parsed,
       botHomeDir: botHome,
-      botName: 'Captain (orca-agent-packs)',
+      botName: 'Orca',
       packDir,
-      project: { name: 'orca-agent-packs', path: '/repo/orca-agent-packs' }
+      project: { name: 'orca-agent-packs', path: '/repo/orca-agent-packs' },
+      agents: rosterAgents
     })
     assert.equal(synced.synced, true)
-    assert.ok(readFileSync(join(botHome, 'SOUL.md'), 'utf8').includes('You are Captain for orca-agent-packs.'))
+    const soulOut = readFileSync(join(botHome, 'SOUL.md'), 'utf8')
+    assert.ok(soulOut.includes('You are Captain for orca-agent-packs.'))
+    assert.ok(soulOut.includes('`cody` (**Cody**): harness `antigravity`, model `gemini-4-neon`, effort `high`'))
+    assert.ok(soulOut.includes('`doug` (**Doug**): harness `claude`, model `claude-opus-5-5`, effort `medium`'))
+    assert.ok(!soulOut.includes('{{agentRoster}}'))
+    // Must NEVER touch JJ's bot.json display name or MEMORY.md.
+    assert.equal(JSON.parse(readFileSync(join(botHome, 'bot.json'), 'utf8')).name, 'Orca')
     assert.ok(readFileSync(join(botHome, 'MEMORY.md'), 'utf8').includes('Keep existing memory.'))
+    assert.ok(existsSync(join(botHome, 'skills', 'diagnose', 'SKILL.md')))
     assert.ok(existsSync(join(botHome, '.agents', 'skills', 'diagnose', 'SKILL.md')))
     assert.ok(existsSync(join(botHome, '.claude', 'skills', 'diagnose', 'SKILL.md')))
     const settings = JSON.parse(readFileSync(join(botHome, '.claude', 'settings.local.json'), 'utf8'))
     assert.equal(settings.model, 'claude-opus-5-5')
     assert.equal(settings.effortLevel, 'high')
+
+    // After sync, SOUL.md sync tag lets renamed bots match even in an unrelated folder name.
+    const installedAfter = listInstalledOrcaBots(homeDir)
+    assert.equal(installedAfter[0]?.syncedBotSlug, 'captain')
+    assert.equal(installedAfter[0]?.syncedProject, 'orca-agent-packs')
+
+    // Automations registration is enabled and idempotent across repeated syncs.
+    const cliCalls: string[][] = []
+    let registeredAutomations: Record<string, unknown>[] = []
+    const mockRunner = async (cliArgs: string[]): Promise<string> => {
+      cliCalls.push(cliArgs)
+      if (cliArgs[1] === 'list') {
+        return JSON.stringify({ ok: true, result: { automations: registeredAutomations } })
+      }
+      if (cliArgs[1] === 'create') {
+        registeredAutomations.push({
+          id: 'auto-1',
+          name: 'Captain sweep',
+          bot: { botId: 'bot-1' },
+          enabled: true,
+          rrule: '0 */2 * * *',
+          prompt: 'Sweep active workers for orca-agent-packs.'
+        })
+        return JSON.stringify({ ok: true, result: { id: 'auto-1' } })
+      }
+      return '{}'
+    }
+    const autoFirst = await syncBotAutomations({
+      bot: parsed,
+      botName: 'Orca',
+      botId: 'bot-1',
+      botAgent: 'claude',
+      project: { name: 'orca-agent-packs', path: '/repo/orca-agent-packs' },
+      runOrca: mockRunner
+    })
+    assert.deepEqual(autoFirst.created, ['Captain sweep'])
+    assert.equal(autoFirst.warnings.length, 0)
+    assert.ok(cliCalls[1]?.includes('--enabled'))
+    assert.ok(cliCalls[1]?.includes('--bot'))
+    assert.ok(cliCalls[1]?.includes('Orca'))
+    assert.ok(cliCalls[1]?.includes('Sweep active workers for orca-agent-packs.'))
+
+    const autoSecond = await syncBotAutomations({
+      bot: parsed,
+      botName: 'Orca',
+      botId: 'bot-1',
+      botAgent: 'claude',
+      project: { name: 'orca-agent-packs', path: '/repo/orca-agent-packs' },
+      runOrca: mockRunner
+    })
+    assert.deepEqual(autoSecond.created, [])
+    assert.deepEqual(autoSecond.existing, ['Captain sweep'])
 
     const saved = await saveBotToPack({
       packDir,
