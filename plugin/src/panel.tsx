@@ -47,9 +47,18 @@ import type {
 const EMPTY_SNAPSHOT: PacksSnapshot = {
   packUrlsText: '',
   packs: [],
+  usingStarterFallback: false,
+  agentCollisions: [],
   agents: [],
   bots: [],
   installedBots: [],
+  packBotOnboarding: {
+    installed: false,
+    dismissed: false,
+    pending: false,
+    templateAvailable: true,
+    hasOtherBots: false
+  },
   projects: [],
   pendingCaptain: null,
   workspaceRecords: [],
@@ -150,6 +159,13 @@ interface ProjectCaptainDraft {
   soul: string
 }
 
+interface NewPackDraft {
+  name: string
+  targetDir: string
+  initGit: boolean
+  setPrimary: boolean
+}
+
 const snapshot = atom<PacksSnapshot>('packs-snapshot', EMPTY_SNAPSHOT)
 const fleetState = atom<FleetSnapshot>('fleet-snapshot', EMPTY_FLEET)
 const loading = atom(true)
@@ -157,6 +173,7 @@ const activeTab = atom<'fleet' | 'agents' | 'bots' | 'packs'>('active-tab', 'fle
 const filterText = atom('filter', '')
 const launchPrompt = atom('launch-prompt', '')
 const newPackUrl = atom('new-pack-url', '')
+const newPackDraft = atom<NewPackDraft | null>(null)
 const busyAction = atom<string | null>(null)
 const editorDraft = atom<AgentEditorDraft | null>(null)
 const botEditorDraft = atom<BotEditorDraft | null>(null)
@@ -237,6 +254,9 @@ async function loadState(): Promise<void> {
     ])
     set(snapshot, next)
     set(fleetState, fleet)
+    if (next.defaultTab) {
+      set(activeTab, next.defaultTab)
+    }
   } catch (error) {
     set(notice, {
       tone: 'danger',
@@ -710,6 +730,132 @@ async function removePackSource(url: string, slug: string): Promise<void> {
       title: 'Remove failed',
       text: error instanceof Error ? error.message : String(error)
     })
+  } finally {
+    set(busyAction, null)
+  }
+}
+
+async function setPrimaryPackAction(url: string, slug: string): Promise<void> {
+  set(busyAction, `primary:${slug}`)
+  set(notice, null)
+  try {
+    const next = await plugin.request('packs.setPrimaryPack', { url })
+    set(snapshot, next)
+    set(notice, {
+      tone: 'success',
+      title: 'Primary pack updated',
+      text: `"${slug}" is now your primary pack and wins on any agent/bot name collisions.`
+    })
+  } catch (error) {
+    set(notice, {
+      tone: 'danger',
+      title: 'Set primary failed',
+      text: error instanceof Error ? error.message : String(error)
+    })
+  } finally {
+    set(busyAction, null)
+  }
+}
+
+function openCreateNewPack(): void {
+  set(activeTab, 'packs')
+  set(newPackDraft, {
+    name: '',
+    targetDir: '',
+    initGit: true,
+    setPrimary: true
+  })
+}
+
+async function createNewPackAction(): Promise<void> {
+  const draft = read(newPackDraft)
+  if (!draft) return
+  if (!draft.name.trim()) {
+    set(notice, {
+      tone: 'danger',
+      title: 'Missing pack name',
+      text: 'Enter a name for your new pack (e.g. my-agent-pack).'
+    })
+    return
+  }
+  set(savingEditor, true)
+  set(notice, null)
+  try {
+    const res = await plugin.request('packs.createPack', {
+      name: draft.name.trim(),
+      ...(draft.targetDir.trim() ? { targetDir: draft.targetDir.trim() } : {}),
+      initGit: draft.initGit,
+      setPrimary: draft.setPrimary
+    })
+    set(snapshot, res.snapshot)
+    set(newPackDraft, null)
+    set(notice, {
+      tone: 'success',
+      title: 'Pack created',
+      text: res.message
+    })
+  } catch (error) {
+    set(notice, {
+      tone: 'danger',
+      title: 'Create pack failed',
+      text: error instanceof Error ? error.message : String(error)
+    })
+  } finally {
+    set(savingEditor, false)
+  }
+}
+
+async function restoreStarterPackAction(): Promise<void> {
+  set(busyAction, 'restore-starter')
+  set(notice, null)
+  try {
+    const next = await plugin.request('packs.restoreStarterPack')
+    set(snapshot, next)
+    set(notice, {
+      tone: 'success',
+      title: 'Starter Pack restored',
+      text: 'Bundled Starter Pack is active again.'
+    })
+  } catch (error) {
+    set(notice, {
+      tone: 'danger',
+      title: 'Restore failed',
+      text: error instanceof Error ? error.message : String(error)
+    })
+  } finally {
+    set(busyAction, null)
+  }
+}
+
+async function startPackBotSetupAction(): Promise<void> {
+  set(busyAction, 'setup-pack-bot')
+  set(notice, null)
+  try {
+    const res = await plugin.request('packs.startPackBotSetup')
+    set(snapshot, res.snapshot)
+    set(notice, {
+      tone: res.alreadyInstalled ? 'success' : 'neutral',
+      title: res.alreadyInstalled ? 'Pack Bot synced' : 'Confirm in New bot dialog',
+      text: res.message
+    })
+  } catch (error) {
+    set(notice, {
+      tone: 'danger',
+      title: 'Pack Bot setup failed',
+      text: error instanceof Error ? error.message : String(error)
+    })
+  } finally {
+    set(busyAction, null)
+  }
+}
+
+async function dismissPackBotOnboardingAction(dismissed: boolean): Promise<void> {
+  set(busyAction, 'dismiss-onboarding')
+  try {
+    const next = await plugin.request('packs.dismissPackBotOnboarding', { dismissed })
+    set(snapshot, next)
+  } catch {
+    // Ignore.
   } finally {
     set(busyAction, null)
   }
@@ -1198,7 +1344,7 @@ function AgentEditor({
 
         <Input
           label="Name"
-          placeholder="Cody"
+          placeholder="Coder"
           value={draft.name}
           disabled={saving}
           onChange={(value) =>
@@ -1210,8 +1356,8 @@ function AgentEditor({
         />
 
         <Input
-          label="Slug (worktree prefix, e.g. cody-*)"
-          placeholder="cody"
+          label="Slug (worktree prefix, e.g. coder-*)"
+          placeholder="coder"
           value={draft.slug}
           disabled={saving}
           onChange={(value) => updateDraft({ slug: value })}
@@ -1234,8 +1380,8 @@ function AgentEditor({
         />
 
         <Input
-          label="Model"
-          placeholder="e.g. gemini-4-neon, claude-opus-5-5"
+          label="Model (optional)"
+          placeholder="Leave blank for harness default"
           value={draft.model}
           disabled={saving}
           onChange={(value) => updateDraft({ model: value })}
@@ -1401,8 +1547,8 @@ function BotEditor({
         />
 
         <Input
-          label="Model"
-          placeholder="e.g. claude-opus-5-5"
+          label="Model (optional)"
+          placeholder="Leave blank for harness default"
           value={draft.model}
           disabled={saving}
           onChange={(value) => updateBotDraft({ model: value })}
@@ -2236,6 +2382,124 @@ function SkillEditor({ draft, saving }: { draft: SkillEditorDraft; saving: boole
   )
 }
 
+function PackBotOnboardingCard({
+  data,
+  busy
+}: {
+  data: PacksSnapshot
+  busy: string | null
+}) {
+  const ob = data.packBotOnboarding
+  if (ob.installed || ob.dismissed) return null
+  const isStarting = busy === 'setup-pack-bot'
+
+  return (
+    <Card
+      title="Do you want to set up Pack Bot?"
+      description='Pack Bot sets up and verifies per-project Captain bots when you ask (e.g. "Captain for my-repo").'
+    >
+      <Stack gap="sm">
+        {ob.pending ? (
+          <Callout tone="warning" title="One confirmation in Orca left" icon="bot">
+            <Stack gap="xs">
+              <Text size="xs">
+                Click <Code>New bot</Code> in Orca&apos;s left Bots sidebar, enter{' '}
+                <Code>Pack Bot</Code> (or keep any name), and press <Code>Create</Code>. Agent
+                Packs will apply the Pack Bot template automatically and wake it to greet you.
+              </Text>
+              <Row gap="xs" wrap>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  icon="close"
+                  disabled={Boolean(busy)}
+                  onPress={() => void cancelPendingCaptainAction()}
+                >
+                  Cancel
+                </Button>
+              </Row>
+            </Stack>
+          </Callout>
+        ) : (
+          <Row gap="xs" wrap>
+            <Button
+              variant="solid"
+              icon="bot"
+              disabled={Boolean(busy)}
+              onPress={() => void startPackBotSetupAction()}
+            >
+              {isStarting ? 'Preparing Pack Bot…' : 'Set up Pack Bot'}
+            </Button>
+            <Button
+              variant="ghost"
+              disabled={Boolean(busy)}
+              onPress={() => void dismissPackBotOnboardingAction(true)}
+            >
+              Not now
+            </Button>
+          </Row>
+        )}
+      </Stack>
+    </Card>
+  )
+}
+
+function NewPackCreator({ draft, saving }: { draft: NewPackDraft; saving: boolean }) {
+  return (
+    <Card
+      title="Create a new pack"
+      description="Scaffolds a valid pack with Pack Bot, Captain, Coder, Reviewer, Researcher, and skills."
+    >
+      <Stack gap="sm">
+        <Input
+          label="Pack name"
+          placeholder="my-agent-pack"
+          value={draft.name}
+          disabled={saving}
+          onChange={(value) => set(newPackDraft, { ...draft, name: value })}
+        />
+        <Input
+          label="Folder path (optional)"
+          placeholder="Leave blank for ~/Documents/agent-packs/<name>"
+          value={draft.targetDir}
+          disabled={saving}
+          onChange={(value) => set(newPackDraft, { ...draft, targetDir: value })}
+        />
+        <Checkbox
+          label="Initialize Git repository with initial commit"
+          checked={draft.initGit}
+          disabled={saving}
+          onChange={(checked) => set(newPackDraft, { ...draft, initGit: checked })}
+        />
+        <Checkbox
+          label="Set as primary pack"
+          checked={draft.setPrimary}
+          disabled={saving}
+          onChange={(checked) => set(newPackDraft, { ...draft, setPrimary: checked })}
+        />
+        <Row gap="xs" wrap>
+          <Button
+            variant="solid"
+            icon="add"
+            disabled={saving || !draft.name.trim()}
+            onPress={() => void createNewPackAction()}
+          >
+            {saving ? 'Creating…' : 'Create pack'}
+          </Button>
+          <Button
+            variant="ghost"
+            icon="close"
+            disabled={saving}
+            onPress={() => set(newPackDraft, null)}
+          >
+            Cancel
+          </Button>
+        </Row>
+      </Stack>
+    </Card>
+  )
+}
+
 export default function Panel() {
   const data = read(snapshot)
   const fleet = read(fleetState)
@@ -2248,6 +2512,7 @@ export default function Panel() {
   const bDraft = read(botEditorDraft)
   const cDraft = read(captainDraft)
   const sDraft = read(skillEditorDraft)
+  const pDraft = read(newPackDraft)
   const isSaving = read(savingEditor)
   const packBySlug = new Map(data.packs.map((p) => [p.slug, p]))
 
@@ -2289,6 +2554,8 @@ export default function Panel() {
       </Row>
 
       {fleet.summaryPopoverOpen ? <FleetSummaryPopover fleet={fleet} /> : null}
+
+      {!isLoading ? <PackBotOnboardingCard data={data} busy={currentBusy} /> : null}
 
       {activeNotice ? (
         <Callout
@@ -2340,7 +2607,7 @@ export default function Panel() {
               ) : data.packs.length === 0 ? (
                 <EmptyState
                   title="No packs configured"
-                  description="Switch to the Packs tab to add a pack Git URL (e.g. https://github.com/jayleaton/agent-pack.git)."
+                  description="Switch to the Packs tab to add a Git URL, add a local folder, create a new pack, or restore the Starter Pack."
                   icon="package"
                 />
               ) : (
@@ -2385,7 +2652,7 @@ export default function Panel() {
                   <Text muted size="xs">
                     Orchestration:{' '}
                     <Code>
-                      orca orchestration worker-start --worktree new-child --keep-open --name cody-task --agent antigravity --spec "..."
+                      orca orchestration worker-start --worktree new-child --keep-open --name coder-task --agent claude --spec "..."
                     </Code>
                   </Text>
 
@@ -2450,7 +2717,66 @@ export default function Panel() {
 
           <Tab value="bots" label={`Bots (${data.bots.length})`} icon="bot">
             <Stack gap="md">
-              {data.pendingCaptain ? (
+              {data.packBotOnboarding.installed && data.packBotOnboarding.installedBot ? (
+                <Card
+                  title={`Pack Bot installed (${data.packBotOnboarding.installedBot.name})`}
+                  description={`~/.orca/bots/${data.packBotOnboarding.installedBot.folder}`}
+                >
+                  <Stack gap="xs">
+                    <Row gap="xs" wrap>
+                      <Badge tone="success">Pack Bot installed</Badge>
+                      <Badge tone="accent">{data.packBotOnboarding.installedBot.agent}</Badge>
+                    </Row>
+                    <Row gap="xs" wrap>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        icon="open-external"
+                        disabled={Boolean(currentBusy)}
+                        onPress={() =>
+                          void openWorkerThreadAction({
+                            workspaceId: `folder:${data.packBotOnboarding.installedBot!.folderPath}`,
+                            botName: data.packBotOnboarding.installedBot!.name
+                          })
+                        }
+                      >
+                        Open Pack Bot
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        icon="refresh"
+                        disabled={Boolean(currentBusy)}
+                        onPress={() => void startPackBotSetupAction()}
+                      >
+                        Re-sync Pack Bot
+                      </Button>
+                    </Row>
+                  </Stack>
+                </Card>
+              ) : data.packBotOnboarding.dismissed ? (
+                <Callout tone="neutral" title="Pack Bot not set up yet" icon="bot">
+                  <Stack gap="xs">
+                    <Text size="xs">
+                      Set up Pack Bot anytime to commission and verify per-project Captain bots from
+                      chat.
+                    </Text>
+                    <Row gap="xs">
+                      <Button
+                        variant="solid"
+                        size="sm"
+                        icon="bot"
+                        disabled={Boolean(currentBusy)}
+                        onPress={() => void startPackBotSetupAction()}
+                      >
+                        Set up Pack Bot
+                      </Button>
+                    </Row>
+                  </Stack>
+                </Callout>
+              ) : null}
+
+              {data.pendingCaptain && data.pendingCaptain.templateSlug !== 'pack-bot' ? (
                 <Callout
                   tone="warning"
                   title={`Waiting for new bot: ${data.pendingCaptain.botName}`}
@@ -2586,41 +2912,84 @@ export default function Panel() {
           <Tab value="packs" label={`Packs (${data.packs.length})`} icon="package">
             <Stack gap="md">
               {sDraft ? <SkillEditor draft={sDraft} saving={isSaving} /> : null}
+              {pDraft ? <NewPackCreator draft={pDraft} saving={isSaving} /> : null}
 
               <Card
                 title="Add pack source"
-                description="Add a Git repository URL or GitHub owner/repo shorthand. Templates you can't push to can be cloned as your private pack."
+                description="Add any Git repository URL (HTTPS or SSH, public or private via your git credentials) or a local folder path. Packs are validated on add."
               >
                 <Stack gap="sm">
                   <Input
-                    label="Pack Git URL"
-                    placeholder="https://github.com/jayleaton/agent-pack.git"
+                    label="Git URL or local folder"
+                    placeholder="https://github.com/your-org/agent-pack.git or ~/my-pack"
                     value={read(newPackUrl)}
                     disabled={currentBusy === 'add-pack'}
                     onChange={(value) => set(newPackUrl, value)}
                     onSubmit={() => void addPackSource()}
                   />
-                  <Row gap="xs">
+                  <Row gap="xs" wrap>
                     <Button
                       variant="solid"
                       icon="add"
                       disabled={currentBusy === 'add-pack' || !read(newPackUrl).trim()}
                       onPress={() => void addPackSource()}
                     >
-                      {currentBusy === 'add-pack' ? 'Adding & syncing…' : 'Add & sync'}
+                      {currentBusy === 'add-pack' ? 'Validating & adding…' : 'Add & sync'}
+                    </Button>
+                    <Button
+                      variant="outline"
+                      icon="folder"
+                      disabled={Boolean(currentBusy) || isSaving}
+                      onPress={() => openCreateNewPack()}
+                    >
+                      Create a new pack
                     </Button>
                   </Row>
                 </Stack>
               </Card>
 
+              {data.packs.length > 1 ? (
+                <Text muted size="xs">
+                  Priority rule: the Primary pack wins when two packs define the same agent or bot
+                  slug, followed by list order below.
+                  {data.agentCollisions.length > 0
+                    ? ` Active overrides: ${data.agentCollisions
+                        .map((c) => `${c.slug} → ${c.winnerPack}`)
+                        .join(', ')}.`
+                    : ''}
+                </Text>
+              ) : null}
+
               <Separator />
 
               {data.packs.length === 0 ? (
-                <EmptyState
-                  title="No pack sources yet"
-                  description="Add a pack Git URL above to load agents, bots, and skills."
-                  icon="package"
-                />
+                <Stack gap="sm">
+                  <EmptyState
+                    title="No pack sources configured"
+                    description="Add a Git URL or local folder above, create a new pack, or restore the bundled Starter Pack."
+                    icon="package"
+                  />
+                  <Row gap="xs" wrap>
+                    <Button
+                      variant="solid"
+                      size="sm"
+                      icon="package"
+                      disabled={Boolean(currentBusy)}
+                      onPress={() => void restoreStarterPackAction()}
+                    >
+                      Restore Starter Pack
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      icon="folder"
+                      disabled={Boolean(currentBusy)}
+                      onPress={() => openCreateNewPack()}
+                    >
+                      Create a new pack
+                    </Button>
+                  </Row>
+                </Stack>
               ) : (
                 <Stack gap="sm">
                   {data.packs.map((pack) => {
@@ -2628,13 +2997,40 @@ export default function Panel() {
                     const actionableUpdates = updates.filter((u) => !u.pinned)
                     const conflictingUpdates = actionableUpdates.filter((u) => u.hasConflict)
                     const showUpdateBanner = updates.length > 0 && !pack.upstreamSkipped
+                    const sourceLabel =
+                      pack.sourceKind === 'starter'
+                        ? 'Starter pack'
+                        : pack.sourceKind === 'local'
+                          ? 'Local folder'
+                          : pack.role === 'mine'
+                            ? 'My pack'
+                            : 'Upstream template'
 
                     return (
-                      <Card key={pack.slug} title={pack.slug} description={pack.url}>
+                      <Card
+                        key={pack.slug}
+                        title={pack.slug}
+                        description={
+                          pack.sourceKind === 'starter'
+                            ? 'Bundled default pack (read-only)'
+                            : pack.localPath || pack.url
+                        }
+                      >
                         <Stack gap="sm">
                           <Row gap="xs" wrap>
-                            <Badge tone={pack.role === 'mine' ? 'accent' : 'warning'}>
-                              {pack.role === 'mine' ? 'My pack' : 'Upstream template'}
+                            {pack.isPrimary ? <Badge tone="accent">Primary</Badge> : null}
+                            <Badge
+                              tone={
+                                pack.sourceKind === 'starter'
+                                  ? 'neutral'
+                                  : pack.sourceKind === 'local'
+                                    ? 'success'
+                                    : pack.role === 'mine'
+                                      ? 'accent'
+                                      : 'warning'
+                              }
+                            >
+                              {sourceLabel}
                             </Badge>
                             <Badge
                               tone={
@@ -2665,6 +3061,11 @@ export default function Panel() {
                           {pack.error ? (
                             <Text tone="danger" size="xs">
                               {pack.error}
+                            </Text>
+                          ) : null}
+                          {pack.validationWarnings && pack.validationWarnings.length > 0 ? (
+                            <Text tone="warning" size="xs">
+                              Validation warning: {pack.validationWarnings.join(' ')}
                             </Text>
                           ) : null}
                           {pack.recoveryNote ? (
@@ -2705,7 +3106,7 @@ export default function Panel() {
                             </Callout>
                           ) : null}
 
-                          {!pack.canPush && !pack.upstreamUrl ? (
+                          {!pack.canPush && !pack.upstreamUrl && pack.sourceKind === 'git' ? (
                             <Callout
                               tone="warning"
                               title="Read-only template pack"
@@ -2864,6 +3265,17 @@ export default function Panel() {
                           ) : null}
 
                           <Row gap="xs" wrap>
+                            {!pack.isPrimary ? (
+                              <Button
+                                variant="solid"
+                                size="sm"
+                                icon="star"
+                                disabled={Boolean(currentBusy)}
+                                onPress={() => void setPrimaryPackAction(pack.url, pack.slug)}
+                              >
+                                {currentBusy === `primary:${pack.slug}` ? 'Setting…' : 'Set as primary'}
+                              </Button>
+                            ) : null}
                             <Button
                               variant="outline"
                               size="sm"

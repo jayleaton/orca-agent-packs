@@ -45,6 +45,222 @@ export interface LoadedPack {
   hasLocalChanges?: boolean
 }
 
+export interface PackValidationResult {
+  valid: boolean
+  errors: string[]
+  warnings: string[]
+  agentCount: number
+  botCount: number
+  skillCount: number
+  hasMetaFile: boolean
+}
+
+export function validatePackDir(packDir: string): PackValidationResult {
+  const errors: string[] = []
+  const warnings: string[] = []
+  let agentCount = 0
+  let botCount = 0
+  let skillCount = 0
+  let hasMetaFile = false
+
+  if (!packDir || !existsSync(packDir)) {
+    return {
+      valid: false,
+      errors: [`Pack directory does not exist: ${packDir || '(empty path)'}`],
+      warnings,
+      agentCount,
+      botCount,
+      skillCount,
+      hasMetaFile
+    }
+  }
+  try {
+    if (!statSync(packDir).isDirectory()) {
+      return {
+        valid: false,
+        errors: [`Pack path is not a directory: ${packDir}`],
+        warnings,
+        agentCount,
+        botCount,
+        skillCount,
+        hasMetaFile
+      }
+    }
+  } catch (err) {
+    return {
+      valid: false,
+      errors: [`Cannot inspect pack directory: ${err instanceof Error ? err.message : String(err)}`],
+      warnings,
+      agentCount,
+      botCount,
+      skillCount,
+      hasMetaFile
+    }
+  }
+
+  const metaPath = join(packDir, '.orca-pack.json')
+  if (existsSync(metaPath)) {
+    hasMetaFile = true
+    try {
+      const parsed = JSON.parse(readFileSync(metaPath, 'utf8')) as unknown
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        errors.push('.orca-pack.json must contain a JSON object.')
+      } else {
+        const rec = parsed as Record<string, unknown>
+        if (
+          rec.updatePolicy !== undefined &&
+          rec.updatePolicy !== 'auto' &&
+          rec.updatePolicy !== 'notify' &&
+          rec.updatePolicy !== 'off'
+        ) {
+          errors.push('.orca-pack.json "updatePolicy" must be "auto", "notify", or "off".')
+        }
+        if (
+          rec.pinnedAgents !== undefined &&
+          (!Array.isArray(rec.pinnedAgents) || !rec.pinnedAgents.every((v) => typeof v === 'string'))
+        ) {
+          errors.push('.orca-pack.json "pinnedAgents" must be an array of strings.')
+        }
+        if (
+          rec.pinnedBots !== undefined &&
+          (!Array.isArray(rec.pinnedBots) || !rec.pinnedBots.every((v) => typeof v === 'string'))
+        ) {
+          errors.push('.orca-pack.json "pinnedBots" must be an array of strings.')
+        }
+      }
+    } catch (err) {
+      errors.push(`.orca-pack.json is not valid JSON: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
+  const knownSkills = new Set<string>()
+  const skillsDir = join(packDir, 'skills')
+  if (existsSync(skillsDir) && statSync(skillsDir).isDirectory()) {
+    for (const entry of readdirSync(skillsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue
+      const skillFile = join(skillsDir, entry.name, 'SKILL.md')
+      if (!existsSync(skillFile)) {
+        warnings.push(`skills/${entry.name}/ is missing SKILL.md and will be ignored.`)
+        continue
+      }
+      try {
+        const text = readFileSync(skillFile, 'utf8')
+        if (!text.trim()) {
+          errors.push(`skills/${entry.name}/SKILL.md is empty.`)
+        } else {
+          knownSkills.add(entry.name)
+          skillCount++
+        }
+      } catch {
+        errors.push(`skills/${entry.name}/SKILL.md is unreadable.`)
+      }
+    }
+  }
+
+  const agentsDir = join(packDir, 'agents')
+  if (existsSync(agentsDir) && statSync(agentsDir).isDirectory()) {
+    for (const entry of readdirSync(agentsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue
+      const agentFile = join(agentsDir, entry.name, 'agent.md')
+      if (!existsSync(agentFile)) {
+        warnings.push(`agents/${entry.name}/ is missing agent.md and will be ignored.`)
+        continue
+      }
+      try {
+        const content = readFileSync(agentFile, 'utf8')
+        const { data } = parseFrontmatter(content)
+        const harness = typeof data.harness === 'string' ? data.harness.trim() : ''
+        if (!harness) {
+          errors.push(`agents/${entry.name}/agent.md is missing required frontmatter key "harness".`)
+          continue
+        }
+        if (data.skills !== undefined && !Array.isArray(data.skills)) {
+          errors.push(`agents/${entry.name}/agent.md frontmatter "skills" must be a YAML list.`)
+          continue
+        }
+        if (Array.isArray(data.skills)) {
+          for (const s of data.skills) {
+            const name = String(s ?? '').trim()
+            if (name && (name.includes('..') || name.includes('/'))) {
+              errors.push(`agents/${entry.name}/agent.md references invalid skill name "${name}".`)
+            } else if (name && knownSkills.size > 0 && !knownSkills.has(name)) {
+              warnings.push(`agents/${entry.name}/agent.md references skill "${name}" not found in skills/.`)
+            }
+          }
+        }
+        agentCount++
+      } catch {
+        errors.push(`agents/${entry.name}/agent.md is unreadable.`)
+      }
+    }
+  }
+
+  const botsDir = join(packDir, 'bots')
+  if (existsSync(botsDir) && statSync(botsDir).isDirectory()) {
+    for (const entry of readdirSync(botsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue
+      const botFile = join(botsDir, entry.name, 'bot.md')
+      if (!existsSync(botFile)) {
+        warnings.push(`bots/${entry.name}/ is missing bot.md and will be ignored.`)
+        continue
+      }
+      try {
+        const content = readFileSync(botFile, 'utf8')
+        const { data } = parseFrontmatter(content)
+        const rawMax = data.maxParallelWorkers ?? data.max_parallel_workers
+        if (rawMax !== undefined) {
+          const num = typeof rawMax === 'number' ? rawMax : Number.parseInt(String(rawMax), 10)
+          if (!Number.isFinite(num) || num <= 0) {
+            errors.push(`bots/${entry.name}/bot.md "maxParallelWorkers" must be a positive integer.`)
+            continue
+          }
+        }
+        if (data.automations !== undefined) {
+          if (!Array.isArray(data.automations)) {
+            errors.push(`bots/${entry.name}/bot.md "automations" must be a YAML list.`)
+            continue
+          }
+          for (const auto of data.automations) {
+            const rec = auto && typeof auto === 'object' ? (auto as Record<string, unknown>) : null
+            if (
+              !rec ||
+              typeof rec.name !== 'string' ||
+              !rec.name.trim() ||
+              typeof rec.schedule !== 'string' ||
+              !rec.schedule.trim() ||
+              typeof rec.prompt !== 'string' ||
+              !rec.prompt.trim()
+            ) {
+              errors.push(
+                `bots/${entry.name}/bot.md has an automation missing required "name", "schedule", or "prompt".`
+              )
+            }
+          }
+        }
+        botCount++
+      } catch {
+        errors.push(`bots/${entry.name}/bot.md is unreadable.`)
+      }
+    }
+  }
+
+  if (agentCount === 0 && botCount === 0 && skillCount === 0 && !hasMetaFile) {
+    errors.push(
+      'Not a valid agent pack: expected at least one of agents/<name>/agent.md, bots/<id>/bot.md, skills/<name>/SKILL.md, or .orca-pack.json.'
+    )
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    warnings,
+    agentCount,
+    botCount,
+    skillCount,
+    hasMetaFile
+  }
+}
+
 export function slugify(value: string): string {
   return value
     .trim()

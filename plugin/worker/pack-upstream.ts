@@ -11,7 +11,14 @@ import {
   type CreatedGitHubRepo
 } from './github-api'
 import { slugify } from './pack-parser'
-import { localPackDir, localPacksBaseDir, normalizePackGitUrl, packSlugFromUrl } from './pack-sync'
+import {
+  detectPackSourceKind,
+  localPackDir,
+  localPacksBaseDir,
+  normalizePackGitUrl,
+  packSlugFromUrl
+} from './pack-sync'
+import { isStarterPackUrl } from './starter-pack'
 import { commitAndPushPackChanges } from './pack-writer'
 
 const execFileAsync = promisify(execFile)
@@ -153,6 +160,9 @@ export async function savePackMeta(args: {
   if (!next.skippedUpstreamSha) delete next.skippedUpstreamSha
 
   writeLocalMetaEntry(args.packSlug, next, home)
+  if (isStarterPackUrl(args.packUrl)) {
+    return { meta: next, pushed: false }
+  }
   const res = await commitAndPushPackChanges({
     packDir: args.packDir,
     packUrl: args.packUrl,
@@ -209,6 +219,12 @@ export async function detectPackWriteAccess(
   packUrl: string,
   packDir: string
 ): Promise<{ canPush: boolean; isGitHub: boolean }> {
+  if (isStarterPackUrl(packUrl)) {
+    return { canPush: false, isGitHub: false }
+  }
+  if (detectPackSourceKind(packUrl) === 'local') {
+    return { canPush: true, isGitHub: false }
+  }
   const gh = parseGitHubOwnerRepo(packUrl)
   if (gh) {
     const access = await getGitHubRepoAccess(packUrl, packDir)
@@ -217,7 +233,7 @@ export async function detectPackWriteAccess(
     }
     return { canPush: false, isGitHub: true }
   }
-  // Local bare/file path remotes (e.g. unit tests) are writable if the remote target exists.
+  // Local bare/file path remotes (e.g. unit tests) or non-GitHub hosts rely on git credentials at push time.
   if (existsSync(packUrl) || packUrl.startsWith('file://')) {
     return { canPush: true, isGitHub: false }
   }
