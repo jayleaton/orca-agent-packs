@@ -36,12 +36,14 @@ import {
   type FleetWorkspaceSummary
 } from './fleet-collector'
 import {
+  botTemplateFingerprint,
   findInstalledPackBot,
   findMatchingInstalledBot,
   findReachablePackBot,
   listInstalledOrcaBots,
   orcaBotsRoots,
   PACK_BOT_SLUG,
+  readBotSyncFingerprint,
   runOrcaCli,
   suggestedProjectBotName,
   syncBotAutomations,
@@ -871,6 +873,50 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return runPromise
   }
 
+  async function resyncInstalledPackBots(): Promise<void> {
+    const agents = listAgents()
+    for (const installed of enrichInstalledBotsWithProjectLinks(listInstalledOrcaBots())) {
+      const bot = installed.syncedBotSlug ? botsBySlug.get(installed.syncedBotSlug) : undefined
+      if (!bot) continue
+      const packDir = resolvePackDir(bot.packSlug, bot.packUrl)
+      if (!existsSync(packDir)) continue
+      const project = installed.syncedProject
+        ? {
+            name: installed.syncedProject,
+            ...(installed.linkedRepoPath ? { path: installed.linkedRepoPath } : {})
+          }
+        : undefined
+      try {
+        const fingerprint = botTemplateFingerprint({ bot, packDir, project, agents })
+        if (readBotSyncFingerprint(installed.folderPath) === fingerprint) continue
+        const res = syncPackBotToHome({
+          bot,
+          botHomeDir: installed.folderPath,
+          botName: installed.name,
+          packDir,
+          project,
+          agents
+        })
+        const autoRes = await syncBotAutomations({
+          bot,
+          botName: installed.name,
+          botId: installed.id,
+          botAgent: installed.agent,
+          project
+        })
+        orca.log(
+          `Re-applied updated pack template to existing bot: ${res.message}` +
+            (autoRes.updated.length > 0 ? ` Updated automation(s): ${autoRes.updated.join(', ')}.` : '') +
+            (autoRes.warnings.length > 0 ? ` Automation warning: ${autoRes.warnings[0]}` : '')
+        )
+      } catch (error) {
+        orca.log(
+          `Failed to re-apply pack template to bot "${installed.name}": ${error instanceof Error ? error.message : String(error)}`
+        )
+      }
+    }
+  }
+
   async function runSyncConfiguredPacks(): Promise<PacksSnapshot> {
     const configuredUrls = await readConfiguredPackUrls()
     const effectiveUrls = resolveEffectivePackUrls(configuredUrls)
@@ -1053,6 +1099,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     )
 
     rebuildAgentIndex()
+    await resyncInstalledPackBots()
     syncPackStatusIndexToDisk()
     syncing = false
     lastFullSyncAt = Date.now()
