@@ -31,6 +31,8 @@ import {
 } from 'orca'
 import type {
   BotAutomationSpec,
+  BotBackupEntry,
+  BotBackupsState,
   FleetBotGroup,
   FleetGateQuestion,
   FleetSnapshot,
@@ -61,6 +63,15 @@ const EMPTY_SNAPSHOT: PacksSnapshot = {
   },
   projects: [],
   pendingCaptain: null,
+  backups: {
+    enabled: false,
+    hostName: '',
+    peers: [],
+    entries: [],
+    lastCycleAt: 0,
+    running: false,
+    pendingTakeover: null
+  },
   workspaceRecords: [],
   syncing: false,
   selectedAgentSlug: null,
@@ -847,6 +858,137 @@ async function startPackBotSetupAction(): Promise<void> {
   } finally {
     set(busyAction, null)
   }
+}
+
+async function syncBackupsNowAction(): Promise<void> {
+  set(busyAction, 'backups-sync')
+  set(notice, null)
+  try {
+    set(snapshot, await plugin.request('backups.syncNow'))
+  } catch (error) {
+    set(notice, {
+      tone: 'danger',
+      title: 'Backup sync failed',
+      text: error instanceof Error ? error.message : String(error)
+    })
+  } finally {
+    set(busyAction, null)
+  }
+}
+
+async function takeoverBackupAction(entry: BotBackupEntry): Promise<void> {
+  set(busyAction, `takeover:${entry.botKey}`)
+  set(notice, null)
+  try {
+    const res = await plugin.request('backups.takeover', { botKey: entry.botKey })
+    set(snapshot, res.snapshot)
+    set(notice, {
+      tone: res.restored ? 'success' : 'neutral',
+      title: res.restored ? `Took over ${res.botName}` : 'Confirm in New bot dialog',
+      text: res.message
+    })
+  } catch (error) {
+    set(notice, {
+      tone: 'danger',
+      title: 'Takeover failed',
+      text: error instanceof Error ? error.message : String(error)
+    })
+  } finally {
+    set(busyAction, null)
+  }
+}
+
+function backupRoleBadge(entry: BotBackupEntry): { tone: 'success' | 'warning' | 'neutral'; label: string } {
+  if (entry.role === 'primary') return { tone: 'success', label: 'Active here' }
+  if (entry.role === 'paused') return { tone: 'warning', label: `Paused — runs on ${entry.ownerName}` }
+  return { tone: 'neutral', label: `Backup — runs on ${entry.ownerName}` }
+}
+
+function BotBackupsCard({ backups, busy }: { backups: BotBackupsState; busy: string | null }) {
+  if (!backups.enabled) {
+    return (
+      <Callout tone="neutral" title="Bot backups" icon="cloud">
+        <Text size="xs">
+          Pair another Orca machine (Settings → Environments) and bots made from packs are copied to it
+          automatically, so you can take them over there if this machine dies.
+        </Text>
+      </Callout>
+    )
+  }
+  return (
+    <Card
+      title="Bot backups & takeover"
+      description={
+        backups.lastCycleAt
+          ? `This machine: ${backups.hostName} · last backup ${formatSyncTime(backups.lastCycleAt)}`
+          : `This machine: ${backups.hostName}`
+      }
+    >
+      <Stack gap="sm">
+        {backups.peers.length > 0 ? (
+          <Row gap="xs" wrap>
+            {backups.peers.map((peer) => (
+              <Badge
+                key={peer.name}
+                tone={peer.status === 'ok' ? 'success' : peer.status === 'offline' ? 'neutral' : 'warning'}
+              >
+                {peer.status === 'ok'
+                  ? `${peer.name}: ${peer.backups} backup${peer.backups === 1 ? '' : 's'}`
+                  : `${peer.name}: ${peer.detail ?? peer.status}`}
+              </Badge>
+            ))}
+          </Row>
+        ) : null}
+        {backups.entries.length === 0 ? (
+          <Text size="xs" muted>
+            No backups yet. Bots made from packs are backed up on the next sync.
+          </Text>
+        ) : (
+          <Stack gap="sm">
+            {backups.entries.map((entry) => {
+              const badge = backupRoleBadge(entry)
+              return (
+                <Stack key={entry.botKey} gap="xs">
+                  <List>
+                    <ListItem
+                      title={entry.botName}
+                      description={`${entry.project ? `${entry.project} · ` : ''}backed up ${formatSyncTime(entry.takenAt)} · ${entry.openItems} open item${entry.openItems === 1 ? '' : 's'}`}
+                      icon={entry.role === 'primary' ? 'bot' : entry.role === 'paused' ? 'pause' : 'cloud'}
+                    />
+                  </List>
+                  <Row gap="xs" align="center" wrap>
+                    <Badge tone={badge.tone}>{badge.label}</Badge>
+                    {entry.role !== 'primary' ? (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        icon="download"
+                        disabled={Boolean(busy)}
+                        onPress={() => void takeoverBackupAction(entry)}
+                      >
+                        Take over here
+                      </Button>
+                    ) : null}
+                  </Row>
+                </Stack>
+              )
+            })}
+          </Stack>
+        )}
+        <Row gap="xs">
+          <Button
+            variant="ghost"
+            size="sm"
+            icon="refresh"
+            disabled={Boolean(busy) || backups.running}
+            onPress={() => void syncBackupsNowAction()}
+          >
+            {backups.running ? 'Backing up…' : 'Back up now'}
+          </Button>
+        </Row>
+      </Stack>
+    </Card>
+  )
 }
 
 async function dismissPackBotOnboardingAction(dismissed: boolean): Promise<void> {
@@ -2932,6 +3074,8 @@ export default function Panel() {
                   </Stack>
                 </Callout>
               ) : null}
+
+              <BotBackupsCard backups={data.backups} busy={currentBusy} />
 
               {data.pendingCaptain && data.pendingCaptain.templateSlug !== 'pack-bot' ? (
                 <Callout

@@ -182,6 +182,48 @@ export interface WorkspaceRecordEntry {
   updatedAt: string
 }
 
+export interface BotBackupPeerStatus {
+  name: string
+  status: 'ok' | 'offline' | 'no-plugin' | 'needs-update' | 'no-workspace' | 'error'
+  detail?: string
+  backups: number
+  pushed?: number
+  checkedAt: number
+}
+
+export interface BotBackupEntry {
+  botKey: string
+  botName: string
+  agent: string
+  templateSlug?: string
+  project?: string
+  ownerName: string
+  ownerIsHere: boolean
+  epoch: number
+  role: 'primary' | 'standby' | 'paused'
+  localBotName?: string
+  takenAt: number
+  openItems: number
+}
+
+export interface BotBackupsState {
+  enabled: boolean
+  hostName: string
+  peers: BotBackupPeerStatus[]
+  entries: BotBackupEntry[]
+  lastCycleAt: number
+  running: boolean
+  pendingTakeover: { botKey: string; botName: string } | null
+}
+
+export interface BotTakeoverResponse {
+  snapshot: PacksSnapshot
+  restored: boolean
+  needsUiCreation: boolean
+  botName: string
+  message: string
+}
+
 export interface PacksSnapshot {
   packUrlsText: string
   packs: PackSummary[]
@@ -193,6 +235,7 @@ export interface PacksSnapshot {
   packBotOnboarding: PackBotOnboardingState
   projects: OrcaProjectSummary[]
   pendingCaptain: PendingCaptainSetup | null
+  backups: BotBackupsState
   workspaceRecords: WorkspaceRecordEntry[]
   syncing: boolean
   selectedAgentSlug: string | null
@@ -602,6 +645,14 @@ declare module 'orca' {
     'packs.workspaceRecords': {
       input?: { workspacePath?: string; limit?: number }
       output: { host: string; records: WorkspaceRecordEntry[] }
+    }
+    'backups.syncNow': {
+      input?: Record<string, never>
+      output: PacksSnapshot
+    }
+    'backups.takeover': {
+      input: { botKey: string }
+      output: BotTakeoverResponse
     }
     'fleet.state': {
       input?: Record<string, never>

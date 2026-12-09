@@ -16,6 +16,8 @@ import type {
   PendingCaptainSetup
 } from '../src/protocol'
 import { agyShimDir, ensureAgyShim, hasAgyShimInstalled } from './agy-shim'
+import { hasStandbyBanner } from './bot-backup'
+import { createBackupService } from './backup-service'
 import {
   appendBotIntentResult,
   clearAllPendingBotIntents,
@@ -106,12 +108,15 @@ const SYNC_WATCHDOG_MS = 90_000
 const SETTINGS_READ_TIMEOUT_MS = 5_000
 const FLEET_SAFETY_REFRESH_MS = 60_000
 const FLEET_EVENT_DEBOUNCE_MS = 600
+const BOT_BACKUP_INTERVAL_MS = 10 * 60_000
+const BOT_BACKUP_STARTUP_DELAY_MS = 20_000
 const WRITE_ACCESS_CACHE_MS = 10 * 60_000
 
 let activePeriodicTimer: ReturnType<typeof setInterval> | null = null
 let activeFleetTimer: ReturnType<typeof setInterval> | null = null
 let activeFleetDebounce: ReturnType<typeof setTimeout> | null = null
 let activeCaptainWatchTimer: ReturnType<typeof setInterval> | null = null
+let activeBackupTimer: ReturnType<typeof setInterval> | null = null
 let activeBotsFsWatchers: FSWatcher[] = []
 let activeDisposer: (() => void) | null = null
 
@@ -278,6 +283,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       clearInterval(activeCaptainWatchTimer)
       activeCaptainWatchTimer = null
     }
+    if (activeBackupTimer) {
+      clearInterval(activeBackupTimer)
+      activeBackupTimer = null
+    }
     if (activeBotsFsWatchers.length > 0) {
       for (const w of activeBotsFsWatchers) {
         try {
@@ -294,6 +303,19 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     disposed = true
     clearAllTimers()
   }
+
+  const backupService = createBackupService({
+    log: (line) => orca.log(line),
+    notify: (title, body) => {
+      void orca.host.call('notifications.show', { title, body }).catch(() => undefined)
+    },
+    publish: () => publishSnapshot(),
+    listInstalledBots: () => enrichInstalledBotsWithProjectLinks(listInstalledOrcaBots()),
+    registerRestoreIntent: (intent) => {
+      registerPendingBotIntent({ ...intent, host: hostname(), acceptAnyNewBot: true })
+      refreshPendingCaptainFromDisk()
+    }
+  })
 
   function resolvePackDir(packSlug: string, packUrl?: string): string {
     const loaded = packsBySlug.get(packSlug)
@@ -620,6 +642,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       },
       projects,
       pendingCaptain,
+      backups: backupService.state(),
       workspaceRecords: listWorkspaceRecords({ limit: 20 }),
       syncing,
       selectedAgentSlug,
@@ -877,7 +900,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const agents = listAgents()
     for (const installed of enrichInstalledBotsWithProjectLinks(listInstalledOrcaBots())) {
       const bot = installed.syncedBotSlug ? botsBySlug.get(installed.syncedBotSlug) : undefined
-      if (!bot) continue
+      if (!bot || hasStandbyBanner(installed.folderPath)) continue
       const packDir = resolvePackDir(bot.packSlug, bot.packUrl)
       if (!existsSync(packDir)) continue
       const project = installed.syncedProject
@@ -2832,6 +2855,17 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       for (const wanted of intents) {
         const matched = matchInstalledBotForIntent(wanted, installed, existingLinkedFolders)
         if (!matched) continue
+        if (wanted.restoreBackupKey) {
+          removePendingBotIntent(wanted.id)
+          const restored = await backupService.applyRestoreIntent(wanted, matched).catch((error) => {
+            orca.log(`Backup restore into "${matched.name}" failed: ${error instanceof Error ? error.message : String(error)}`)
+            return false
+          })
+          refreshPendingCaptainFromDisk()
+          publishSnapshot()
+          if (restored) anySynced = true
+          continue
+        }
         const ok = await applySingleBotIntent(wanted, matched)
         if (ok) anySynced = true
       }
@@ -2866,6 +2900,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       activeCaptainWatchTimer = setInterval(() => {
         if (disposed) return
         attachBotsRootWatchers()
+        backupService.processTakeoverRequests()
         void tryAutoSyncPendingIntents()
       }, 750)
       activeCaptainWatchTimer.unref?.()
@@ -2952,6 +2987,21 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   }))
 
   // Fleet RPC bridge.
+  orca.hooks.on('terminal.send', (event, next) => {
+    const handled = backupService.handleTerminalSend(event.text)
+    return handled ?? next(event)
+  })
+
+  orca.panels.handle('backups.syncNow', async () => {
+    await backupService.runBackupCycle()
+    return buildSnapshot()
+  })
+
+  orca.panels.handle('backups.takeover', async ({ botKey }) => {
+    const res = await backupService.takeover(botKey)
+    return { snapshot: buildSnapshot(), ...res }
+  })
+
   orca.panels.handle('fleet.state', () => {
     if (fleetSnapshot.updatedAt === 0) {
       scheduleFleetRefresh(50)
@@ -3144,6 +3194,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     void refreshFleetSnapshot()
   }, FLEET_SAFETY_REFRESH_MS)
   activeFleetTimer.unref?.()
+  void backupService.resolveIdentity()
+  const backupStartup = setTimeout(() => {
+    if (!disposed) void backupService.runBackupCycle()
+  }, BOT_BACKUP_STARTUP_DELAY_MS)
+  backupStartup.unref?.()
+  activeBackupTimer = setInterval(() => {
+    if (disposed) return
+    void backupService.runBackupCycle()
+  }, BOT_BACKUP_INTERVAL_MS)
+  activeBackupTimer.unref?.()
 }
 
 export function deactivate(): void {
