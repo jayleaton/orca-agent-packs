@@ -49,7 +49,7 @@ export interface ParsedSoulSyncTag {
 }
 
 export function parseSoulSyncTag(soulText: string): ParsedSoulSyncTag {
-  const match = /<!--\s*orca-agent-packs:([^>]+?)-->/i.exec(soulText)
+  const match = /<!--\s*orca-agent-packs:(?=[^>]*\bbot=)([^>]+?)-->/i.exec(soulText)
   if (!match) return {}
   const body = match[1].trim()
   const botMatch = /\bbot=([^\s]+)/i.exec(body)

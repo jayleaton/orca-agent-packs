@@ -25,6 +25,7 @@ export interface PendingBotIntent {
   acceptAnyNewBot?: boolean
   greetOnSync?: boolean
   existingBotIds?: string[]
+  restoreBackupKey?: string
   createdAt: number
 }
 
@@ -157,6 +158,7 @@ export function registerPendingBotIntent(
     ...(input.notifyBot?.trim() ? { notifyBot: input.notifyBot.trim() } : {}),
     ...(input.acceptAnyNewBot ? { acceptAnyNewBot: true } : {}),
     ...(input.greetOnSync ? { greetOnSync: true } : {}),
+    ...(input.restoreBackupKey ? { restoreBackupKey: input.restoreBackupKey } : {}),
     existingBotIds: input.existingBotIds ?? existingBots.map((b) => b.id),
     createdAt: input.createdAt ?? Date.now()
   }
@@ -311,7 +313,7 @@ function listInstalledBots() {
         seen.add(parsed.id)
         const soulPath = path.join(folderPath, 'SOUL.md')
         const soul = fs.existsSync(soulPath) ? fs.readFileSync(soulPath, 'utf8') : ''
-        const tagMatch = /<!--\\s*orca-agent-packs:([^>]+?)-->/i.exec(soul)
+        const tagMatch = /<!--\\s*orca-agent-packs:(?=[^>]*\\bbot=)([^>]+?)-->/i.exec(soul)
         const tagBody = tagMatch ? tagMatch[1] : ''
         const botTag = /\\bbot=([^\\s]+)/i.exec(tagBody)?.[1]
         const packTag = /\\bpack=([^\\s]+)/i.exec(tagBody)?.[1]
@@ -529,6 +531,57 @@ if (cmd === 'status') {
   process.exit(0)
 }
 
+if (cmd === 'backups') {
+  const backupsRoot = path.join(packsRoot, 'bot-backups')
+  const ownership = readJson(path.join(backupsRoot, 'ownership.json'), {})
+  const backups = []
+  if (fs.existsSync(backupsRoot)) {
+    for (const entry of fs.readdirSync(backupsRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name.startsWith('.')) continue
+      const snap = readJson(path.join(backupsRoot, entry.name, 'snapshot.json'), null)
+      if (!snap || !snap.botKey) continue
+      const record = ownership[snap.botKey] || null
+      const owner = (record && record.owner) || snap.owner || {}
+      backups.push({
+        botKey: snap.botKey,
+        botName: snap.botName,
+        project: snap.project || null,
+        runsOn: owner.name || null,
+        epoch: record ? record.epoch : snap.epoch,
+        backedUpAt: new Date(snap.takenAt).toISOString(),
+        openItems: (snap.openItems || []).length
+      })
+    }
+  }
+  console.log(JSON.stringify({ ok: true, host: os.hostname(), backups }, null, 2))
+  process.exit(0)
+}
+
+if (cmd === 'takeover') {
+  const bot = String(flags.bot || flags['bot-name'] || flags.name || '').trim()
+  if (!bot) {
+    console.error(JSON.stringify({ ok: false, error: '--bot <name|botKey> is required' }))
+    process.exit(1)
+  }
+  const requestsFile = path.join(packsRoot, 'bot-backups', 'takeover-requests.json')
+  const request = { id: crypto.randomUUID(), bot, requestedAt: Date.now() }
+  const current = readJson(requestsFile, [])
+  current.push(request)
+  writeJson(requestsFile, current)
+  console.log(
+    JSON.stringify(
+      {
+        ok: true,
+        request,
+        next: 'The agent-packs plugin claims the bot now. If no bot with that name exists on this machine, ask your owner to create it in Bots → New bot; then run: orca-pack-bot wait --bot-name "<name>" --since ' + request.requestedAt
+      },
+      null,
+      2
+    )
+  )
+  process.exit(0)
+}
+
 if (cmd === 'cancel') {
   const botName = String(flags['bot-name'] || flags.name || '').trim().toLowerCase()
   const intentId = String(flags['intent-id'] || '').trim()
@@ -544,7 +597,7 @@ if (cmd === 'cancel') {
 }
 
 console.log(
-  'Usage: orca-pack-bot <register|wait|status|cancel> [--bot-name <name>] [--template <slug>] [--project <name>] [--repo-path <path>] [--host <host>] [--timeout-ms <ms>]'
+  'Usage: orca-pack-bot <register|wait|status|cancel|backups|takeover> [--bot <name|botKey>] [--bot-name <name>] [--template <slug>] [--project <name>] [--repo-path <path>] [--host <host>] [--timeout-ms <ms>]'
 )
 process.exit(cmd === 'help' ? 0 : 1)
 `

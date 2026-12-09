@@ -86,6 +86,9 @@
       },
       {
         "event": "agent.prompt.before"
+      },
+      {
+        "event": "terminal.send"
       }
     ],
     "settings": [
