@@ -103,6 +103,15 @@ const ONBOARDING_STATE = {
   },
   projects: [],
   pendingCaptain: null,
+  backups: {
+    enabled: false,
+    hostName: 'Studio-01',
+    peers: [],
+    entries: [],
+    lastCycleAt: 0,
+    running: false,
+    pendingTakeover: null
+  },
   workspaceRecords: [],
   syncing: false,
   selectedAgentSlug: null,
@@ -295,6 +304,46 @@ const LOADED_STATE = {
     }
   ],
   pendingCaptain: null,
+  backups: {
+    enabled: true,
+    hostName: 'Studio-01',
+    peers: [
+      { name: 'dev-box', status: 'ok' as const, backups: 2, checkedAt: 1795929139828 },
+      { name: 'desktop-pc', status: 'needs-update' as const, detail: 'Update Agent Packs on this machine to enable bot backups.', backups: 0, checkedAt: 1795929139828 }
+    ],
+    entries: [
+      {
+        botKey: '3fd28804-282c-4a18-97ce-db5376f2d4e3',
+        botName: 'Captain (lockpick)',
+        agent: 'claude',
+        templateSlug: 'captain',
+        project: 'lockpick',
+        ownerName: 'Studio-01',
+        ownerIsHere: true,
+        epoch: 1,
+        role: 'primary' as const,
+        localBotName: 'Captain (lockpick)',
+        takenAt: 1795929139828,
+        openItems: 2
+      },
+      {
+        botKey: '9c1e2a77-0000-4000-8000-000000000001',
+        botName: 'Captain (wealth)',
+        agent: 'claude',
+        templateSlug: 'captain',
+        project: 'wealth',
+        ownerName: 'dev-box',
+        ownerIsHere: false,
+        epoch: 2,
+        role: 'standby' as const,
+        takenAt: 1795929139828,
+        openItems: 0
+      }
+    ],
+    lastCycleAt: 1795929139828,
+    running: false,
+    pendingTakeover: null
+  },
   workspaceRecords: [],
   syncing: false,
   selectedAgentSlug: 'coder',
@@ -492,6 +541,13 @@ export default defineCheck({
       'packs.state': LOADED_STATE,
       'packs.panelOpened': LOADED_STATE,
       'fleet.state': { ...LOADED_FLEET, defaultExpandedBotIds: ['bot-1'] }
+    }
+  },
+  botBackups: {
+    requests: {
+      'packs.state': { ...LOADED_STATE, defaultTab: 'bots' as const },
+      'packs.panelOpened': { ...LOADED_STATE, defaultTab: 'bots' as const },
+      'fleet.state': LOADED_FLEET
     }
   },
   twoPacks: {

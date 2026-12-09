@@ -118,3 +118,13 @@ Verify every item directly on live state before reporting:
    - Multi-host sync status (or single-machine mode)
    - Durable `run_id` verified in `MEMORY.md`
    - Smoke worker result and cleanup confirmation
+
+## Backups & takeover (when asked to move a bot or recover one from a dead machine)
+
+Agent Packs keeps a backup of every pack-made bot on each paired Orca machine (SOUL.md, MEMORY.md, notes, skills, open items, recent chats, automations, own MCP tool list — never secrets or host-local `run_id`s). Only the machine that runs a bot keeps its automations on; backups are passive.
+
+1. List backups on this machine: `"$HOME/.orca-packs/bin/orca-pack-bot" backups` (shows each bot, where it runs, epoch, and when it was last backed up).
+2. Take a bot over here: `"$HOME/.orca-packs/bin/orca-pack-bot" takeover --bot "<bot name>"`.
+   - If a bot with that name already exists on this machine (for example a paused older copy), it is restored and woken immediately.
+   - Otherwise ask the user to create a bot with that exact name in Orca's **Bots → New bot**; then run `"$HOME/.orca-packs/bin/orca-pack-bot" wait --bot-name "<bot name>" --since <requestedAt>` to confirm the restore.
+3. Report: bot name, where it ran before, open items carried over, and that the old copy pauses itself (automations off, standby note in its SOUL.md) as soon as that machine is reachable again.

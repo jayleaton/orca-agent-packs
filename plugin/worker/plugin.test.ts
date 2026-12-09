@@ -47,6 +47,17 @@ import {
   recordWorkspaceEntry
 } from './workspace-records'
 import { agyShimDir, ensureAgyShim } from './agy-shim'
+import { createBackupService } from './backup-service'
+import {
+  applyOwnershipClaim,
+  botBackupsRoot,
+  handleRelayMessage,
+  readBotLineage,
+  readOwnership,
+  readStoredSnapshot,
+  writeOwnership
+} from './bot-backup'
+import type { OrcaJsonResult } from './peer-relay'
 import {
   ensureBotCli,
   readBotIntentResults,
@@ -2861,5 +2872,195 @@ test('Fleet deduplicates repeated dispatches of the same worker, caps history at
     assert.equal(fleet.bots[0]?.counts?.failed, 0)
   } finally {
     rmSync(tmpHome, { recursive: true, force: true })
+  }
+})
+
+test('backs up pack bots to paired machines, takes over on a peer, and pauses the old primary', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'orca-bot-backup-'))
+  try {
+    type Machine = {
+      name: string
+      runtimeId: string
+      home: string
+      logs: string[]
+      peers: Machine[]
+      edits: string[][]
+      service: ReturnType<typeof createBackupService>
+      intents: { botName: string; restoreBackupKey: string }[]
+    }
+    const ok = (result: unknown): OrcaJsonResult => {
+      const json = { ok: true, result } as Record<string, unknown>
+      return { ok: true, json, raw: JSON.stringify(json) }
+    }
+    const makeMachine = (name: string, runtimeId: string): Machine => {
+      const home = join(root, name)
+      mkdirSync(join(home, '.orca', 'bots'), { recursive: true })
+      const machine = { name, runtimeId, home, logs: [], peers: [], edits: [], intents: [] } as unknown as Machine
+      const run = async (args: string[]): Promise<OrcaJsonResult> => {
+        const envIdx = args.indexOf('--environment')
+        if (envIdx !== -1) {
+          const peer = machine.peers.find((p) => p.name === args[envIdx + 1])
+          if (!peer) return { ok: false, json: null, raw: '' }
+          const cmd = args.slice(0, 2).join(' ')
+          if (cmd === 'plugin list') return ok({ plugins: [{ pluginKey: 'local.agent-packs', status: 'running' }] })
+          if (cmd === 'worktree list') return ok({ worktrees: [{ id: 'repo::~', displayName: '~' }] })
+          if (cmd === 'terminal create') return ok({ terminal: { handle: `term_${peer.name}` } })
+          if (cmd === 'terminal close') return ok({ closed: true })
+          if (cmd === 'plugin logs') return ok({ lines: peer.logs.map((line) => ({ line })) })
+          if (cmd === 'terminal send') {
+            const handled = peer.service.handleTerminalSend(args[args.indexOf('--text') + 1])
+            if (!handled) return ok({ send: { accepted: true } })
+            const json = { ok: false, error: { code: 'denied_by_plugin', data: { reason: handled.deny } } }
+            return { ok: false, json, raw: JSON.stringify(json) }
+          }
+          return { ok: false, json: null, raw: '' }
+        }
+        const cmd = args.slice(0, 2).join(' ')
+        if (cmd === 'status --json') return ok({ runtime: { runtimeId: machine.runtimeId } })
+        if (cmd === 'host name') return ok({ machineName: machine.name })
+        if (cmd === 'environment list') {
+          return ok({ environments: machine.peers.map((p) => ({ id: p.runtimeId, name: p.name, runtimeId: p.runtimeId })) })
+        }
+        if (cmd === 'automations list') {
+          return ok({
+            automations: [
+              { id: `auto-${machine.name}`, name: 'Captain watchdog sweep', prompt: 'Sweep demo', rrule: '0 */2 * * *', enabled: true, bot: { botId: `bot-${machine.name}` } }
+            ]
+          })
+        }
+        if (cmd === 'automations edit') {
+          machine.edits.push(args)
+          return ok({})
+        }
+        if (cmd === 'bot item') {
+          return ok({ items: [{ number: 3, title: 'Ship login', status: 'in-progress', links: [{ kind: 'url', ref: 'https://example.invalid/pr/1' }] }, { number: 1, title: 'Old', status: 'done', links: [] }] })
+        }
+        if (cmd === 'bot chats') return ok({ chats: [{ title: 'Home', home: true, lastActivityAt: 1, lastAsked: 'status?' }] })
+        if (cmd === 'bot tools') return ok({ own: [{ name: 'docs', url: 'https://mcp.example.invalid', env: { TOKEN: 'secret' } }] })
+        return ok({})
+      }
+      machine.service = createBackupService({
+        home,
+        runJson: run,
+        log: (line) => machine.logs.push(line),
+        notify: () => undefined,
+        publish: () => undefined,
+        listInstalledBots: () => listInstalledOrcaBots(home),
+        registerRestoreIntent: (intent) => machine.intents.push(intent)
+      })
+      return machine
+    }
+    const writeBot = (machine: Machine, extra: Record<string, string>) => {
+      const dir = join(machine.home, '.orca', 'bots', 'captain-demo')
+      mkdirSync(dir, { recursive: true })
+      writeFileSync(join(dir, 'bot.json'), JSON.stringify({ id: `bot-${machine.name}`, name: 'Captain (demo)', agent: 'claude' }))
+      for (const [rel, text] of Object.entries(extra)) {
+        mkdirSync(join(dir, rel, '..'), { recursive: true })
+        writeFileSync(join(dir, rel), text)
+      }
+      return dir
+    }
+
+    const studio = makeMachine('studio', 'rt-studio-0001')
+    const devBox = makeMachine('devbox', 'rt-devbox-0002')
+    const lonely = makeMachine('lonely', 'rt-lonely-0003')
+    studio.peers = [devBox]
+
+    // Single machine with zero paired environments stays a no-op.
+    writeBot(lonely, { 'SOUL.md': 'Captain.\n<!-- orca-agent-packs:bot=captain pack=demo project=demo -->\n' })
+    await lonely.service.runBackupCycle()
+    assert.equal(existsSync(botBackupsRoot(lonely.home)), false)
+
+    const studioBotDir = writeBot(studio, {
+      'SOUL.md': 'Captain for demo.\n<!-- orca-agent-packs:bot=captain pack=demo project=demo -->\n',
+      'MEMORY.md': '# Memory\n- 2026-12-01 | project=demo | run_id=run_abc123 (Captain durable Run)\n- 2026-12-02 prefers squash merges\n',
+      'memory/decisions.md': 'Use Postgres.\n',
+      'skills/verify-work/SKILL.md': 'verify\n',
+      '.env': 'TOKEN=secret\n',
+      'AGENTS.md': 'generated\n'
+    })
+    await devBox.service.resolveIdentity()
+    await studio.service.runBackupCycle()
+
+    const botKey = 'bot-studio'
+    const onPeer = readStoredSnapshot(botKey, devBox.home)
+    assert.ok(onPeer, 'backup replicated to paired machine')
+    assert.equal(onPeer!.owner.name, 'studio')
+    assert.equal(onPeer!.epoch, 1)
+    assert.ok(onPeer!.files['MEMORY.md'].data.includes('prefers squash merges'))
+    assert.equal(onPeer!.files['MEMORY.md'].data.includes('run_id=run_'), false)
+    assert.ok(onPeer!.files['memory/decisions.md'])
+    assert.ok(onPeer!.files['skills/verify-work/SKILL.md'])
+    assert.equal(onPeer!.files['.env'], undefined)
+    assert.equal(onPeer!.files['AGENTS.md'], undefined)
+    assert.deepEqual(onPeer!.openItems.map((i) => i.title), ['Ship login'])
+    assert.deepEqual(onPeer!.tools, [{ name: 'docs', url: 'https://mcp.example.invalid', envKeys: ['TOKEN'] }])
+    assert.equal(onPeer!.automations[0]?.name, 'Captain watchdog sweep')
+    assert.equal(devBox.service.state().entries[0]?.role, 'standby')
+    assert.equal(devBox.edits.length, 0)
+
+    // Studio dies; take the bot over on dev-box (no bot there yet → needs one New bot click).
+    const outcome = await devBox.service.takeover('Captain (demo)')
+    assert.equal(outcome.needsUiCreation, true)
+    assert.equal(devBox.intents[0]?.restoreBackupKey, botKey)
+    const devBotDir = writeBot(devBox, { 'SOUL.md': 'Fresh bot\n' })
+    const created = listInstalledOrcaBots(devBox.home)[0]
+    const restored = await devBox.service.applyRestoreIntent(
+      { id: 'i1', botName: 'Captain (demo)', templateSlug: 'captain', host: 'devbox', restoreBackupKey: botKey, createdAt: Date.now() },
+      created
+    )
+    assert.equal(restored, true)
+    assert.ok(readFileSync(join(devBotDir, 'MEMORY.md'), 'utf8').includes('prefers squash merges'))
+    assert.ok(readFileSync(join(devBotDir, 'SOUL.md'), 'utf8').includes('Captain for demo.'))
+    assert.ok(existsSync(join(devBotDir, 'skills', 'verify-work', 'SKILL.md')))
+    assert.deepEqual(readBotLineage(devBotDir), { botKey, epoch: 2 })
+    assert.equal(readOwnership(devBox.home)[botKey]?.owner.name, 'devbox')
+    assert.equal(devBox.service.state().entries[0]?.role, 'primary')
+
+    // Studio comes back: it learns the takeover, pauses its copy, and never overwrites the newer backup.
+    await studio.service.runBackupCycle()
+    assert.equal(readOwnership(studio.home)[botKey]?.epoch, 2)
+    assert.ok(readFileSync(join(studioBotDir, 'SOUL.md'), 'utf8').includes('STANDBY'))
+    assert.ok(studio.edits.some((a) => a.includes('auto-studio') && a.includes('--disabled')))
+    assert.equal(studio.service.state().entries[0]?.role, 'paused')
+    assert.equal(listInstalledOrcaBots(studio.home)[0]?.syncedBotSlug, 'captain', 'standby note keeps the pack sync tag readable')
+    assert.equal(readStoredSnapshot(botKey, devBox.home)?.owner.name, 'devbox')
+    assert.equal(readStoredSnapshot(botKey, studio.home)?.owner.name, 'devbox')
+
+    // Taking it back on studio restores into the paused copy and clears the standby note.
+    const back = await studio.service.takeover(botKey)
+    assert.equal(back.restored, true)
+    assert.equal(readFileSync(join(studioBotDir, 'SOUL.md'), 'utf8').includes('STANDBY'), false)
+    assert.deepEqual(readBotLineage(studioBotDir), { botKey, epoch: 3 })
+    await studio.service.runBackupCycle()
+    assert.equal(readOwnership(devBox.home)[botKey]?.epoch, 3)
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    assert.ok(devBox.edits.some((a) => a.includes('auto-devbox') && a.includes('--disabled')))
+    assert.ok(readFileSync(join(devBotDir, 'SOUL.md'), 'utf8').includes('STANDBY'))
+
+    // Concurrent takeovers at the same epoch resolve to the same winner on every machine.
+    const a = { runtimeId: 'rt-aaaa', name: 'a' }
+    const z = { runtimeId: 'rt-zzzz', name: 'z' }
+    const tieHome = join(root, 'tie')
+    assert.equal(applyOwnershipClaim({ botKey: 'k', epoch: 4, owner: a, botName: 'B' }, tieHome), true)
+    assert.equal(applyOwnershipClaim({ botKey: 'k', epoch: 4, owner: z, botName: 'B' }, tieHome), true)
+    assert.equal(applyOwnershipClaim({ botKey: 'k', epoch: 4, owner: a, botName: 'B' }, tieHome), false)
+    assert.equal(readOwnership(tieHome).k?.owner.runtimeId, 'rt-zzzz')
+
+    // hello pages by offset and never skips entries when a page cannot hold many.
+    const pageHome = join(root, 'paging')
+    const many: Record<string, { epoch: number; owner: typeof a; botName: string; updatedAt: number }> = {}
+    for (let i = 0; i < 23; i++) many[`bot-${String(i).padStart(2, '0')}-${'x'.repeat(30)}`] = { epoch: 1, owner: a, botName: `B${i}`, updatedAt: 1 }
+    writeOwnership(many, pageHome)
+    const seen: string[] = []
+    let offset: number | undefined = 0
+    while (offset !== undefined) {
+      const reply = handleRelayMessage({ op: 'hello', from: a, offset }, { me: { runtimeId: 'r'.repeat(36), name: 'n'.repeat(40) }, home: pageHome, log: () => undefined })
+      seen.push(...(reply.claims ?? []).map((c) => c[0]))
+      offset = reply.next
+    }
+    assert.equal(new Set(seen).size, 23)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
   }
 })
