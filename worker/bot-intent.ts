@@ -564,7 +564,8 @@ if (cmd === 'takeover') {
     process.exit(1)
   }
   const requestsFile = path.join(packsRoot, 'bot-backups', 'takeover-requests.json')
-  const request = { id: crypto.randomUUID(), bot, requestedAt: Date.now() }
+  const on = String(flags.on || '').trim()
+  const request = { id: crypto.randomUUID(), bot, ...(on ? { on } : {}), requestedAt: Date.now() }
   const current = readJson(requestsFile, [])
   current.push(request)
   writeJson(requestsFile, current)
@@ -597,7 +598,7 @@ if (cmd === 'cancel') {
 }
 
 console.log(
-  'Usage: orca-pack-bot <register|wait|status|cancel|backups|takeover> [--bot <name|botKey>] [--bot-name <name>] [--template <slug>] [--project <name>] [--repo-path <path>] [--host <host>] [--timeout-ms <ms>]'
+  'Usage: orca-pack-bot <register|wait|status|cancel|backups|takeover> [--bot <name|botKey>] [--on <paired machine>] [--bot-name <name>] [--template <slug>] [--project <name>] [--repo-path <path>] [--host <host>] [--timeout-ms <ms>]'
 )
 process.exit(cmd === 'help' ? 0 : 1)
 `

@@ -324,7 +324,8 @@ const LOADED_STATE = {
         role: 'primary' as const,
         localBotName: 'Captain (lockpick)',
         takenAt: 1795929139828,
-        openItems: 2
+        openItems: 2,
+        takeoverTargets: [{ machine: 'dev-box', here: false }]
       },
       {
         botKey: '9c1e2a77-0000-4000-8000-000000000001',
@@ -337,7 +338,8 @@ const LOADED_STATE = {
         epoch: 2,
         role: 'standby' as const,
         takenAt: 1795929139828,
-        openItems: 0
+        openItems: 0,
+        takeoverTargets: [{ machine: 'Studio-01', here: true }]
       }
     ],
     lastCycleAt: 1795929139828,

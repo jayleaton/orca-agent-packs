@@ -239,7 +239,13 @@ export async function replicateWithPeers(args: {
   await Promise.all(
     args.peers.map(async (env) => {
       const session = new PeerRelaySession(args.run, env)
-      const status: BotBackupPeerStatus = { name: env.name, status: 'ok', backups: 0, checkedAt: Date.now() }
+      const status: BotBackupPeerStatus = {
+        name: env.name,
+        status: 'ok',
+        ...(env.runtimeId ? { runtimeId: env.runtimeId } : {}),
+        backups: 0,
+        checkedAt: Date.now()
+      }
       statuses.push(status)
       try {
         const opened = await session.open()
@@ -259,6 +265,7 @@ export async function replicateWithPeers(args: {
           offset = reply.next !== undefined && reply.next > offset ? reply.next : undefined
         }
         status.backups = claims.length
+        if (peerRuntimeId) status.runtimeId = peerRuntimeId
         open.push({ session, status, peerRuntimeId, claims })
       } catch (error) {
         status.status = error instanceof RelayNotInterceptedError ? 'needs-update' : 'error'
