@@ -33,6 +33,7 @@ import type {
   BotAutomationSpec,
   BotBackupEntry,
   BotBackupsState,
+  BotTakeoverTarget,
   FleetBotGroup,
   FleetGateQuestion,
   FleetSnapshot,
@@ -876,15 +877,29 @@ async function syncBackupsNowAction(): Promise<void> {
   }
 }
 
-async function takeoverBackupAction(entry: BotBackupEntry): Promise<void> {
+const TAKEOVER_HERE = '__here__'
+const takeoverTargetChoice = atom<Record<string, string>>('backup-takeover-target', {})
+
+function takeoverTargetValue(target: BotTakeoverTarget): string {
+  return target.here ? TAKEOVER_HERE : target.machine
+}
+
+async function takeoverBackupAction(entry: BotBackupEntry, target: BotTakeoverTarget): Promise<void> {
   set(busyAction, `takeover:${entry.botKey}`)
   set(notice, null)
   try {
-    const res = await plugin.request('backups.takeover', { botKey: entry.botKey })
+    const res = await plugin.request('backups.takeover', {
+      botKey: entry.botKey,
+      ...(target.here ? {} : { machine: target.machine })
+    })
     set(snapshot, res.snapshot)
     set(notice, {
       tone: res.restored ? 'success' : 'neutral',
-      title: res.restored ? `Took over ${res.botName}` : 'Confirm in New bot dialog',
+      title: res.restored
+        ? `${res.botName} now runs on ${target.machine}`
+        : target.here
+          ? 'Confirm in New bot dialog'
+          : `Create ${res.botName} on ${target.machine}`,
       text: res.message
     })
   } catch (error) {
@@ -902,6 +917,37 @@ function backupRoleBadge(entry: BotBackupEntry): { tone: 'success' | 'warning' |
   if (entry.role === 'primary') return { tone: 'success', label: 'Active here' }
   if (entry.role === 'paused') return { tone: 'warning', label: `Paused — runs on ${entry.ownerName}` }
   return { tone: 'neutral', label: `Backup — runs on ${entry.ownerName}` }
+}
+
+function BackupTakeoverPicker({ entry, busy }: { entry: BotBackupEntry; busy: string | null }) {
+  const targets = entry.takeoverTargets
+  if (targets.length === 0) return null
+  const chosen = read(takeoverTargetChoice)[entry.botKey]
+  const target = targets.find((t) => takeoverTargetValue(t) === chosen) ?? targets[0]
+  return (
+    <Row gap="xs" align="center" wrap>
+      <Select
+        label={`Take over ${entry.botName} on`}
+        labelHidden
+        value={takeoverTargetValue(target)}
+        disabled={Boolean(busy)}
+        options={targets.map((t) => ({
+          value: takeoverTargetValue(t),
+          label: t.here ? `${t.machine} (this machine)` : t.machine
+        }))}
+        onChange={(value) => set(takeoverTargetChoice, { ...read(takeoverTargetChoice), [entry.botKey]: value })}
+      />
+      <Button
+        variant="outline"
+        size="sm"
+        icon="download"
+        disabled={Boolean(busy)}
+        onPress={() => void takeoverBackupAction(entry, target)}
+      >
+        {busy === `takeover:${entry.botKey}` ? 'Taking over…' : 'Take over'}
+      </Button>
+    </Row>
+  )
 }
 
 function BotBackupsCard({ backups, busy }: { backups: BotBackupsState; busy: string | null }) {
@@ -958,17 +1004,7 @@ function BotBackupsCard({ backups, busy }: { backups: BotBackupsState; busy: str
                   </List>
                   <Row gap="xs" align="center" wrap>
                     <Badge tone={badge.tone}>{badge.label}</Badge>
-                    {entry.role !== 'primary' ? (
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        icon="download"
-                        disabled={Boolean(busy)}
-                        onPress={() => void takeoverBackupAction(entry)}
-                      >
-                        Take over here
-                      </Button>
-                    ) : null}
+                    <BackupTakeoverPicker entry={entry} busy={busy} />
                   </Row>
                 </Stack>
               )

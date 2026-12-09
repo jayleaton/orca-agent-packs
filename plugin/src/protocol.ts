@@ -185,6 +185,7 @@ export interface WorkspaceRecordEntry {
 export interface BotBackupPeerStatus {
   name: string
   status: 'ok' | 'offline' | 'no-plugin' | 'needs-update' | 'no-workspace' | 'error'
+  runtimeId?: string
   detail?: string
   backups: number
   pushed?: number
@@ -204,6 +205,13 @@ export interface BotBackupEntry {
   localBotName?: string
   takenAt: number
   openItems: number
+  takeoverTargets: BotTakeoverTarget[]
+}
+
+/** A machine this bot can be taken over on: this machine (`here`) or a reachable paired machine by environment name. */
+export interface BotTakeoverTarget {
+  machine: string
+  here: boolean
 }
 
 export interface BotBackupsState {
@@ -651,7 +659,7 @@ declare module 'orca' {
       output: PacksSnapshot
     }
     'backups.takeover': {
-      input: { botKey: string }
+      input: { botKey: string; machine?: string }
       output: BotTakeoverResponse
     }
     'fleet.state': {

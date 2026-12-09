@@ -2946,7 +2946,8 @@ test('backs up pack bots to paired machines, takes over on a peer, and pauses th
         notify: () => undefined,
         publish: () => undefined,
         listInstalledBots: () => listInstalledOrcaBots(home),
-        registerRestoreIntent: (intent) => machine.intents.push(intent)
+        registerRestoreIntent: (intent) => machine.intents.push(intent),
+        remoteClaimPollMs: 5
       })
       return machine
     }
@@ -3037,6 +3038,19 @@ test('backs up pack bots to paired machines, takes over on a peer, and pauses th
     await new Promise((resolve) => setTimeout(resolve, 50))
     assert.ok(devBox.edits.some((a) => a.includes('auto-devbox') && a.includes('--disabled')))
     assert.ok(readFileSync(join(devBotDir, 'SOUL.md'), 'utf8').includes('STANDBY'))
+
+    // From studio's panel, move the running bot to devbox: devbox restores its paused copy and studio pauses at once.
+    assert.deepEqual(studio.service.state().entries[0]?.takeoverTargets, [{ machine: 'devbox', here: false }])
+    assert.deepEqual(devBox.service.state().entries[0]?.takeoverTargets, [{ machine: 'devbox', here: true }])
+    const moved = await studio.service.takeoverOn(botKey, 'devbox')
+    assert.equal(moved.restored, true)
+    assert.equal(readOwnership(studio.home)[botKey]?.owner.name, 'devbox')
+    assert.equal(readOwnership(studio.home)[botKey]?.epoch, 4)
+    assert.deepEqual(readBotLineage(devBotDir), { botKey, epoch: 4 })
+    assert.equal(readFileSync(join(devBotDir, 'SOUL.md'), 'utf8').includes('STANDBY'), false)
+    assert.ok(readFileSync(join(studioBotDir, 'SOUL.md'), 'utf8').includes('STANDBY'))
+    assert.equal(studio.service.state().entries[0]?.role, 'paused')
+    await assert.rejects(studio.service.takeoverOn(botKey, 'nowhere'), /not a paired machine/)
 
     // Concurrent takeovers at the same epoch resolve to the same winner on every machine.
     const a = { runtimeId: 'rt-aaaa', name: 'a' }

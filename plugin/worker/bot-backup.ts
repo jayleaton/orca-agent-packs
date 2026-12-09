@@ -211,7 +211,7 @@ export function writeStandbyBanner(botHomeDir: string, args: { ownerName: string
     STANDBY_BANNER_START,
     `> **STANDBY — this copy was taken over by \`${args.ownerName}\` (epoch ${args.epoch}, ${new Date(args.at).toISOString()}).**`,
     '> Do not run sweeps, dispatch workers, update items, or act on project work from this machine.',
-    `> Tell your owner the active copy now runs on \`${args.ownerName}\`. To move it back here, use **Take over here** in Agent Packs → Bots → Backups (or \`orca-pack-bot takeover --bot "<name>"\`).`,
+    `> Tell your owner the active copy now runs on \`${args.ownerName}\`. To move it back here, pick this machine under **Take over on** in Agent Packs → Bots → Bot backups & takeover (or \`orca-pack-bot takeover --bot "<name>"\`).`,
     STANDBY_BANNER_END,
     ''
   ].join('\n')
@@ -633,6 +633,7 @@ export type RelayMessage =
   | { op: 'claim'; from: HostIdentity; botKey: string; epoch: number; owner: HostIdentity; botName: string }
   | { op: 'export'; from: HostIdentity; botKey: string; nonce: string }
   | { op: 'who'; from: HostIdentity; botKey: string }
+  | { op: 'takeover'; from: HostIdentity; botKey: string }
 
 /** [shortKey, epoch, snapshotFingerprint8, ownerRuntime8] */
 export type RelayClaimEntry = [string, number, string, string]
@@ -646,6 +647,7 @@ export interface RelayReply {
   stored?: boolean
   advanced?: boolean
   chunks?: number
+  needsUi?: boolean
   claim?: { botKey: string; epoch: number; owner: HostIdentity; botName: string }
   error?: string
 }
@@ -712,6 +714,7 @@ export interface RelayHandlerContext {
   log: (line: string) => void
   onClaimApplied?: (botKey: string) => void
   onSnapshotStored?: (botKey: string) => void
+  onTakeoverRequested?: (botKey: string, from: HostIdentity) => { needsUi: boolean }
 }
 
 /** Handles one relay message on the receiving machine. Pure filesystem work so it fits the hook budget. */
@@ -761,6 +764,12 @@ export function handleRelayMessage(msg: RelayMessage, ctx: RelayHandlerContext):
           botName: (record?.botName ?? snap?.botName ?? '').slice(0, 80)
         }
       }
+    }
+    if (msg.op === 'takeover') {
+      const key = resolveStoredBotKey(msg.botKey, home)
+      if (!key || !readStoredSnapshot(key, home)) return { ok: false, error: 'no-backup' }
+      if (!ctx.onTakeoverRequested) return { ok: false, error: 'unknown-op' }
+      return { ok: true, needsUi: ctx.onTakeoverRequested(key, msg.from).needsUi }
     }
     if (msg.op === 'export') {
       const key = resolveStoredBotKey(msg.botKey, home)

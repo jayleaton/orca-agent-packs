@@ -2997,8 +2997,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return buildSnapshot()
   })
 
-  orca.panels.handle('backups.takeover', async ({ botKey }) => {
-    const res = await backupService.takeover(botKey)
+  orca.panels.handle('backups.takeover', async ({ botKey, machine }) => {
+    const res = machine ? await backupService.takeoverOn(botKey, machine) : await backupService.takeover(botKey)
     return { snapshot: buildSnapshot(), ...res }
   })
 

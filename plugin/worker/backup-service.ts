@@ -1,8 +1,15 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir, hostname } from 'node:os'
 import { join } from 'node:path'
-import type { BotBackupEntry, BotBackupPeerStatus, BotBackupsState, InstalledOrcaBotSummary } from '../src/protocol'
+import type {
+  BotBackupEntry,
+  BotBackupPeerStatus,
+  BotBackupsState,
+  BotTakeoverTarget,
+  InstalledOrcaBotSummary
+} from '../src/protocol'
 import {
+  applyOwnershipClaim,
   botBackupsRoot,
   botKeyForInstalledBot,
   buildBotSnapshot,
@@ -32,7 +39,14 @@ import {
 import { appendBotIntentResult, type PendingBotIntent } from './bot-intent'
 import { syncBotAutomations } from './bot-sync'
 import type { PackBot } from './pack-parser'
-import { parseEnvironmentList, replicateWithPeers, runOrcaJsonCli, type OrcaJsonRunner } from './peer-relay'
+import {
+  parseEnvironmentList,
+  PeerRelaySession,
+  RelayNotInterceptedError,
+  replicateWithPeers,
+  runOrcaJsonCli,
+  type OrcaJsonRunner
+} from './peer-relay'
 
 export interface BackupServiceDeps {
   log: (line: string) => void
@@ -49,6 +63,7 @@ export interface BackupServiceDeps {
   }) => void
   runJson?: OrcaJsonRunner
   home?: string
+  remoteClaimPollMs?: number
 }
 
 export interface TakeoverOutcome {
@@ -61,6 +76,7 @@ export interface TakeoverOutcome {
 interface TakeoverRequest {
   id: string
   bot: string
+  on?: string
   requestedAt: number
 }
 
@@ -305,10 +321,7 @@ export function createBackupService(deps: BackupServiceDeps) {
       }
     }
     claimOwnership(botKey, me, snapshot.botName, home)
-    const installed = deps.listInstalledBots()
-    const target =
-      installed.find((b) => readBotLineage(b.folderPath)?.botKey === botKey) ??
-      installed.find((b) => b.name.trim().toLowerCase() === snapshot.botName.trim().toLowerCase())
+    const target = findLocalBot(botKey, snapshot.botName)
     if (target) {
       await restoreInto(target, snapshot, previous.name)
       void runBackupCycle()
@@ -337,6 +350,89 @@ export function createBackupService(deps: BackupServiceDeps) {
     }
   }
 
+  function findLocalBot(botKey: string, botName: string): InstalledOrcaBotSummary | undefined {
+    const installed = deps.listInstalledBots()
+    return (
+      installed.find((b) => readBotLineage(b.folderPath)?.botKey === botKey) ??
+      installed.find((b) => b.name.trim().toLowerCase() === botName.trim().toLowerCase())
+    )
+  }
+
+  /** Asks a paired machine to take the bot over, then adopts its claim so this copy pauses right away. */
+  async function takeoverOn(key: string, machine: string): Promise<TakeoverOutcome> {
+    await resolveIdentity()
+    const botKey = resolveStoredBotKey(key, home)
+    const snapshot = botKey ? readStoredSnapshot(botKey, home) : null
+    if (!botKey || !snapshot) throw new Error(`No backup found for "${key}".`)
+    const envs = parseEnvironmentList(await runJson(['environment', 'list', '--json'], 5000).catch(() => ({ ok: false, json: null, raw: '' })))
+    const env = envs.find((e) => e.name === machine)
+    if (!env) throw new Error(`"${machine}" is not a paired machine (Settings → Environments).`)
+    const owner = readOwnership(home)[botKey]?.owner ?? snapshot.owner
+    if (env.runtimeId && owner.runtimeId === env.runtimeId) {
+      return { restored: false, needsUiCreation: false, botName: snapshot.botName, message: `"${snapshot.botName}" already runs on ${machine}.` }
+    }
+    await runBackupCycle()
+    const session = new PeerRelaySession(runJson, env)
+    const opened = await session.open()
+    if (!opened.ok) throw new Error(`${machine}: ${opened.detail}`)
+    try {
+      const outdated = `Update Agent Packs on ${machine} to take bots over there.`
+      const reply = await session.send({ op: 'takeover', from: me, botKey }).catch((error: unknown) => {
+        throw error instanceof RelayNotInterceptedError ? new Error(outdated) : error
+      })
+      if (!reply.ok) {
+        throw new Error(
+          reply.error === 'unknown-op'
+            ? outdated
+            : reply.error === 'no-backup'
+              ? `${machine} has no backup of "${snapshot.botName}" yet. Run Back up now and try again.`
+              : `${machine} refused the takeover: ${reply.error ?? 'unknown error'}`
+        )
+      }
+      const peerRuntimeId = reply.rt ?? env.runtimeId ?? ''
+      const pollMs = deps.remoteClaimPollMs ?? 500
+      for (let attempt = 0; attempt < 20 && peerRuntimeId; attempt++) {
+        const who = await session.send({ op: 'who', from: me, botKey }).catch(() => null)
+        if (who?.ok && who.claim && who.claim.owner.runtimeId === peerRuntimeId) {
+          if (applyOwnershipClaim(who.claim, home)) await reconcileLocalBots({ snapshot: false })
+          break
+        }
+        await new Promise((resolve) => setTimeout(resolve, pollMs))
+      }
+      deps.log(`Asked ${machine} to take over "${snapshot.botName}" (was on ${owner.name}).`)
+      return {
+        restored: !reply.needsUi,
+        needsUiCreation: Boolean(reply.needsUi),
+        botName: snapshot.botName,
+        message: reply.needsUi
+          ? `${machine} claimed "${snapshot.botName}". Create a bot with that name in Bots → New bot on ${machine} to finish; its backup restores automatically.`
+          : `"${snapshot.botName}" now runs on ${machine}. Other copies pause.`
+      }
+    } finally {
+      await session.close()
+    }
+  }
+
+  function handleTakeoverRequest(botKey: string, from: HostIdentity): { needsUi: boolean } {
+    const snapshot = readStoredSnapshot(botKey, home)
+    const needsUi = !findLocalBot(botKey, snapshot?.botName ?? botKey)
+    setTimeout(() => {
+      void takeover(botKey)
+        .then((res) => {
+          deps.log(`Takeover requested by ${from.name}: ${res.message}`)
+          if (res.needsUiCreation) {
+            deps.notify(
+              `Finish takeover: ${res.botName}`,
+              `${from.name} moved "${res.botName}" to this machine. Create a bot with that name in Bots → New bot to restore it.`
+            )
+          }
+        })
+        .catch((error) => deps.log(`Takeover requested by ${from.name} failed: ${error instanceof Error ? error.message : String(error)}`))
+        .finally(() => deps.publish())
+    }, 0)
+    return { needsUi }
+  }
+
   async function applyRestoreIntent(intent: PendingBotIntent, bot: InstalledOrcaBotSummary): Promise<boolean> {
     const botKey = intent.restoreBackupKey
     const snapshot = botKey ? readStoredSnapshot(botKey, home) : null
@@ -363,7 +459,7 @@ export function createBackupService(deps: BackupServiceDeps) {
     if (requests.length === 0) return
     writeFileSync(file, '[]\n', 'utf8')
     for (const req of requests) {
-      void takeover(req.bot)
+      void (req.on ? takeoverOn(req.bot, req.on) : takeover(req.bot))
         .then((res) => deps.log(`CLI takeover "${req.bot}": ${res.message}`))
         .catch((error) => {
           deps.log(`CLI takeover "${req.bot}" failed: ${error instanceof Error ? error.message : String(error)}`)
@@ -402,9 +498,20 @@ export function createBackupService(deps: BackupServiceDeps) {
           void reconcileLocalBots({ snapshot: false }).finally(() => deps.publish())
         }, 0)
       },
-      onSnapshotStored: () => deps.publish()
+      onSnapshotStored: () => deps.publish(),
+      onTakeoverRequested: handleTakeoverRequest
     })
     return { deny: encodeRelayReply(reply) }
+  }
+
+  function takeoverTargets(role: BotBackupEntry['role'], owner: HostIdentity): BotTakeoverTarget[] {
+    const targets: BotTakeoverTarget[] = role === 'primary' ? [] : [{ machine: me.name, here: true }]
+    for (const peer of peers) {
+      if (peer.status !== 'ok') continue
+      if (peer.runtimeId ? peer.runtimeId === owner.runtimeId : peer.name === owner.name) continue
+      targets.push({ machine: peer.name, here: false })
+    }
+    return targets
   }
 
   function state(): BotBackupsState {
@@ -434,7 +541,8 @@ export function createBackupService(deps: BackupServiceDeps) {
         role,
         ...(local ? { localBotName: local.name } : {}),
         takenAt: snap.takenAt,
-        openItems: snap.openItems.length
+        openItems: snap.openItems.length,
+        takeoverTargets: takeoverTargets(role, owner)
       }
     })
     return {
@@ -452,6 +560,7 @@ export function createBackupService(deps: BackupServiceDeps) {
     resolveIdentity,
     runBackupCycle,
     takeover,
+    takeoverOn,
     applyRestoreIntent,
     processTakeoverRequests,
     handleTerminalSend,
