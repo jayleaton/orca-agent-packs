@@ -155,7 +155,7 @@ export function createBackupService(deps: BackupServiceDeps) {
       }
       if (!lineage) writeBotLineage(bot.folderPath, { botKey, epoch: record.epoch })
       const localEpoch = lineage?.epoch ?? record.epoch
-      if (record.owner.runtimeId !== me.runtimeId && record.epoch > localEpoch) {
+      if (record.owner.runtimeId !== me.runtimeId && record.epoch >= localEpoch) {
         await pauseSupersededBot(bot, botKey)
         continue
       }

@@ -250,12 +250,13 @@ export async function replicateWithPeers(args: {
         }
         const claims: RelayClaimEntry[] = []
         let peerRuntimeId = env.runtimeId ?? ''
-        for (let page = 0; page < 50; page++) {
-          const reply = await session.send({ op: 'hello', from: args.me, page })
+        let offset: number | undefined = 0
+        while (offset !== undefined) {
+          const reply: RelayReply = await session.send({ op: 'hello', from: args.me, offset })
           if (!reply.ok) throw new Error(reply.error ?? 'hello failed')
           peerRuntimeId = reply.rt ?? peerRuntimeId
           claims.push(...(reply.claims ?? []))
-          if (!reply.more) break
+          offset = reply.next !== undefined && reply.next > offset ? reply.next : undefined
         }
         status.backups = claims.length
         open.push({ session, status, peerRuntimeId, claims })
@@ -275,8 +276,10 @@ export async function replicateWithPeers(args: {
       for (const [short, epoch, fp8, owner8] of peer.claims) {
         try {
           let key = localKeyIndex(home).get(short)
-          const localEpoch = key ? (readOwnership(home)[key]?.epoch ?? readStoredSnapshot(key, home)?.epoch ?? 0) : 0
-          if (epoch > localEpoch) {
+          const localRecord = key ? readOwnership(home)[key] : undefined
+          const localEpoch = key ? (localRecord?.epoch ?? readStoredSnapshot(key, home)?.epoch ?? 0) : 0
+          const localOwner8 = (localRecord?.owner.runtimeId ?? '').slice(0, 8)
+          if (epoch > localEpoch || (epoch === localEpoch && owner8 !== '' && owner8 !== localOwner8)) {
             const who = await peer.session.send({ op: 'who', from: args.me, botKey: short })
             if (who.ok && who.claim && applyOwnershipClaim(who.claim, home)) {
               key = who.claim.botKey
@@ -309,7 +312,7 @@ export async function replicateWithPeers(args: {
         const owner = record?.owner ?? snap.owner
         try {
           if (owner.runtimeId === peer.peerRuntimeId && entry && entry[1] >= ourEpoch) continue
-          if (!entry || entry[1] < ourEpoch) {
+          if (!entry || entry[1] < ourEpoch || (entry[1] === ourEpoch && entry[3] !== owner.runtimeId.slice(0, 8))) {
             await peer.session.send({
               op: 'claim',
               from: args.me,

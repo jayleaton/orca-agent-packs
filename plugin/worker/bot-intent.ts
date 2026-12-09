@@ -313,7 +313,7 @@ function listInstalledBots() {
         seen.add(parsed.id)
         const soulPath = path.join(folderPath, 'SOUL.md')
         const soul = fs.existsSync(soulPath) ? fs.readFileSync(soulPath, 'utf8') : ''
-        const tagMatch = /<!--\\s*orca-agent-packs:([^>]+?)-->/i.exec(soul)
+        const tagMatch = /<!--\\s*orca-agent-packs:(?=[^>]*\\bbot=)([^>]+?)-->/i.exec(soul)
         const tagBody = tagMatch ? tagMatch[1] : ''
         const botTag = /\\bbot=([^\\s]+)/i.exec(tagBody)?.[1]
         const packTag = /\\bpack=([^\\s]+)/i.exec(tagBody)?.[1]

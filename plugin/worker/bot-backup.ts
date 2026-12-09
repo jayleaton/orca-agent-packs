@@ -20,8 +20,8 @@ export const RELAY_REPLY_PREFIX = 'agent-packs-relay:'
 export const RELAY_EXPORT_LOG_PREFIX = 'agent-packs-export'
 const RELAY_REPLY_MAX_CHARS = 480
 const MAX_BACKUP_FILE_BYTES = 1024 * 1024
-const STANDBY_BANNER_START = '<!-- orca-agent-packs:standby -->'
-const STANDBY_BANNER_END = '<!-- /orca-agent-packs:standby -->'
+const STANDBY_BANNER_START = '<!-- orca-bot-standby -->'
+const STANDBY_BANNER_END = '<!-- /orca-bot-standby -->'
 
 const ORCA_GENERATED_FILES = new Set(['bot.json', 'AGENTS.md', 'CLAUDE.md', '.orca-pack-sync.json', BOT_LINEAGE_FILE])
 const HARNESS_DIRS = new Set(['.agents', '.claude', '.codex', '.opencode', '.git', 'node_modules'])
@@ -253,17 +253,12 @@ export function collectBotHomeFiles(botHomeDir: string): { files: Record<string,
         continue
       }
       const childAbs = join(botHomeDir, childRel)
-      let isDir = entry.isDirectory()
-      let isFile = entry.isFile()
       if (entry.isSymbolicLink()) {
-        try {
-          const st = statSync(childAbs)
-          isDir = st.isDirectory()
-          isFile = st.isFile()
-        } catch {
-          continue
-        }
+        skipped.push(`${childRel} (symlink)`)
+        continue
       }
+      const isDir = entry.isDirectory()
+      const isFile = entry.isFile()
       if (isDir) {
         walk(childRel)
         continue
@@ -443,6 +438,16 @@ export function parseChatDigest(raw: string, limit = 10): BackupChatDigest[] {
   }
 }
 
+/** Same-epoch claims from two machines (concurrent takeovers) resolve to the larger runtime id everywhere. */
+export function claimBeats(
+  a: { epoch: number; owner: HostIdentity },
+  b: { epoch: number; owner: HostIdentity } | undefined
+): boolean {
+  if (!b) return true
+  if (a.epoch !== b.epoch) return a.epoch > b.epoch
+  return a.owner.runtimeId > b.owner.runtimeId
+}
+
 /** Stores an incoming snapshot unless this machine already knows a newer epoch for the bot. */
 export function acceptIncomingSnapshot(
   snapshot: BotBackupSnapshot,
@@ -451,14 +456,18 @@ export function acceptIncomingSnapshot(
   if (snapshot.schema !== BOT_BACKUP_SCHEMA || !snapshot.botKey) return { stored: false, reason: 'bad-schema' }
   const ownership = readOwnership(home)
   const known = ownership[snapshot.botKey]
-  if (known && known.epoch > snapshot.epoch) return { stored: false, reason: 'stale-epoch' }
+  if (known && known.owner.runtimeId !== snapshot.owner.runtimeId && !claimBeats(snapshot, known)) {
+    return { stored: false, reason: 'stale-epoch' }
+  }
   const existing = readStoredSnapshot(snapshot.botKey, home)
-  if (existing && existing.epoch > snapshot.epoch) return { stored: false, reason: 'stale-epoch' }
-  if (existing && existing.epoch === snapshot.epoch && existing.takenAt > snapshot.takenAt) {
+  if (existing && existing.owner.runtimeId !== snapshot.owner.runtimeId && !claimBeats(snapshot, existing)) {
+    return { stored: false, reason: 'stale-epoch' }
+  }
+  if (existing && existing.epoch === snapshot.epoch && existing.owner.runtimeId === snapshot.owner.runtimeId && existing.takenAt > snapshot.takenAt) {
     return { stored: false, reason: 'older' }
   }
   writeStoredSnapshot(snapshot, home)
-  if (!known || known.epoch < snapshot.epoch) {
+  if (!known || (known.owner.runtimeId !== snapshot.owner.runtimeId && claimBeats(snapshot, known)) || known.epoch < snapshot.epoch) {
     ownership[snapshot.botKey] = {
       epoch: snapshot.epoch,
       owner: snapshot.owner,
@@ -477,7 +486,9 @@ export function applyOwnershipClaim(
 ): boolean {
   const ownership = readOwnership(home)
   const known = ownership[claim.botKey]
-  if (known && known.epoch >= claim.epoch) return false
+  if (known && (known.owner.runtimeId === claim.owner.runtimeId ? known.epoch >= claim.epoch : !claimBeats(claim, known))) {
+    return false
+  }
   ownership[claim.botKey] = {
     epoch: claim.epoch,
     owner: claim.owner,
@@ -588,7 +599,7 @@ export function restoreSnapshotToHome(args: {
   }
   for (const [rel, entry] of Object.entries(snapshot.files)) {
     if (
-      rel.split(/[\\/]/).some((seg) => seg === '..' || seg === '') ||
+      rel.split(/[\\/]/).some((seg) => seg === '..' || seg === '.' || seg === '') ||
       /^[a-zA-Z]:/.test(rel) ||
       ORCA_GENERATED_FILES.has(rel) ||
       HARNESS_DIRS.has(rel.split(/[\\/]/)[0])
@@ -617,7 +628,7 @@ export function restoreSnapshotToHome(args: {
 // through its deny reason, which Orca caps at ~500 characters.
 
 export type RelayMessage =
-  | { op: 'hello'; from: HostIdentity; page?: number }
+  | { op: 'hello'; from: HostIdentity; offset?: number }
   | { op: 'put'; from: HostIdentity; xfer: string; index: number; total: number; data: string }
   | { op: 'claim'; from: HostIdentity; botKey: string; epoch: number; owner: HostIdentity; botName: string }
   | { op: 'export'; from: HostIdentity; botKey: string; nonce: string }
@@ -631,7 +642,7 @@ export interface RelayReply {
   rt?: string
   name?: string
   claims?: RelayClaimEntry[]
-  more?: boolean
+  next?: number
   stored?: boolean
   advanced?: boolean
   chunks?: number
@@ -685,14 +696,12 @@ export function buildClaimEntries(home = homedir()): RelayClaimEntry[] {
   })
 }
 
-function fitReply(base: RelayReply, entries: RelayClaimEntry[], page: number): RelayReply {
-  const start = Math.max(0, page) * 8
-  let take = Math.min(8, Math.max(0, entries.length - start))
-  while (take >= 0) {
-    const slice = entries.slice(start, start + take)
-    const reply: RelayReply = { ...base, claims: slice, ...(start + take < entries.length ? { more: true } : {}) }
-    if (encodeRelayReply(reply).length <= RELAY_REPLY_MAX_CHARS || take === 0) return reply
-    take -= 1
+function fitReply(base: RelayReply, entries: RelayClaimEntry[], offset: number): RelayReply {
+  const start = Math.max(0, offset)
+  for (let take = Math.max(0, entries.length - start); take > 0; take--) {
+    const end = start + take
+    const reply: RelayReply = { ...base, claims: entries.slice(start, end), ...(end < entries.length ? { next: end } : {}) }
+    if (encodeRelayReply(reply).length <= RELAY_REPLY_MAX_CHARS) return reply
   }
   return { ...base, claims: [] }
 }
@@ -711,7 +720,7 @@ export function handleRelayMessage(msg: RelayMessage, ctx: RelayHandlerContext):
   const base: RelayReply = { ok: true, rt: ctx.me.runtimeId, name: ctx.me.name }
   try {
     if (msg.op === 'hello') {
-      return fitReply(base, buildClaimEntries(home), msg.page ?? 0)
+      return fitReply(base, buildClaimEntries(home), msg.offset ?? 0)
     }
     if (msg.op === 'claim') {
       const advanced = applyOwnershipClaim(

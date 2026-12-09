@@ -48,7 +48,15 @@ import {
 } from './workspace-records'
 import { agyShimDir, ensureAgyShim } from './agy-shim'
 import { createBackupService } from './backup-service'
-import { botBackupsRoot, readBotLineage, readOwnership, readStoredSnapshot } from './bot-backup'
+import {
+  applyOwnershipClaim,
+  botBackupsRoot,
+  handleRelayMessage,
+  readBotLineage,
+  readOwnership,
+  readStoredSnapshot,
+  writeOwnership
+} from './bot-backup'
 import type { OrcaJsonResult } from './peer-relay'
 import {
   ensureBotCli,
@@ -3015,6 +3023,7 @@ test('backs up pack bots to paired machines, takes over on a peer, and pauses th
     assert.ok(readFileSync(join(studioBotDir, 'SOUL.md'), 'utf8').includes('STANDBY'))
     assert.ok(studio.edits.some((a) => a.includes('auto-studio') && a.includes('--disabled')))
     assert.equal(studio.service.state().entries[0]?.role, 'paused')
+    assert.equal(listInstalledOrcaBots(studio.home)[0]?.syncedBotSlug, 'captain', 'standby note keeps the pack sync tag readable')
     assert.equal(readStoredSnapshot(botKey, devBox.home)?.owner.name, 'devbox')
     assert.equal(readStoredSnapshot(botKey, studio.home)?.owner.name, 'devbox')
 
@@ -3028,6 +3037,29 @@ test('backs up pack bots to paired machines, takes over on a peer, and pauses th
     await new Promise((resolve) => setTimeout(resolve, 50))
     assert.ok(devBox.edits.some((a) => a.includes('auto-devbox') && a.includes('--disabled')))
     assert.ok(readFileSync(join(devBotDir, 'SOUL.md'), 'utf8').includes('STANDBY'))
+
+    // Concurrent takeovers at the same epoch resolve to the same winner on every machine.
+    const a = { runtimeId: 'rt-aaaa', name: 'a' }
+    const z = { runtimeId: 'rt-zzzz', name: 'z' }
+    const tieHome = join(root, 'tie')
+    assert.equal(applyOwnershipClaim({ botKey: 'k', epoch: 4, owner: a, botName: 'B' }, tieHome), true)
+    assert.equal(applyOwnershipClaim({ botKey: 'k', epoch: 4, owner: z, botName: 'B' }, tieHome), true)
+    assert.equal(applyOwnershipClaim({ botKey: 'k', epoch: 4, owner: a, botName: 'B' }, tieHome), false)
+    assert.equal(readOwnership(tieHome).k?.owner.runtimeId, 'rt-zzzz')
+
+    // hello pages by offset and never skips entries when a page cannot hold many.
+    const pageHome = join(root, 'paging')
+    const many: Record<string, { epoch: number; owner: typeof a; botName: string; updatedAt: number }> = {}
+    for (let i = 0; i < 23; i++) many[`bot-${String(i).padStart(2, '0')}-${'x'.repeat(30)}`] = { epoch: 1, owner: a, botName: `B${i}`, updatedAt: 1 }
+    writeOwnership(many, pageHome)
+    const seen: string[] = []
+    let offset: number | undefined = 0
+    while (offset !== undefined) {
+      const reply = handleRelayMessage({ op: 'hello', from: a, offset }, { me: { runtimeId: 'r'.repeat(36), name: 'n'.repeat(40) }, home: pageHome, log: () => undefined })
+      seen.push(...(reply.claims ?? []).map((c) => c[0]))
+      offset = reply.next
+    }
+    assert.equal(new Set(seen).size, 23)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
