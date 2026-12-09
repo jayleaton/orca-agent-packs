@@ -1811,6 +1811,65 @@ Captain for {{project}} ({{repoPath}}), up to {{maxParallelWorkers}} workers.
   }
 })
 
+test('pack sync re-applies updated templates to existing bots only when the template changed', async () => {
+  const tmpHome = mkdtempSync(join(tmpdir(), 'orca-bot-resync-test-'))
+  const prevEnv = {
+    HOME: process.env.HOME,
+    USERPROFILE: process.env.USERPROFILE,
+    ORCA_AGENT_PACKS_SKIP_BOT_CLI: process.env.ORCA_AGENT_PACKS_SKIP_BOT_CLI
+  }
+  process.env.HOME = tmpHome
+  process.env.USERPROFILE = tmpHome
+  process.env.ORCA_AGENT_PACKS_SKIP_BOT_CLI = '1'
+  try {
+    const packDir = join(tmpHome, 'my-pack')
+    mkdirSync(join(packDir, 'bots', 'captain'), { recursive: true })
+    mkdirSync(join(packDir, 'skills', 'github-git'), { recursive: true })
+    writeFileSync(join(packDir, 'skills', 'github-git', 'SKILL.md'), '---\nname: github-git\n---\nGit v2.\n')
+    writeFileSync(
+      join(packDir, 'bots', 'captain', 'bot.md'),
+      '---\nname: Captain\nharness: claude\nskills:\n  - github-git\n---\n\nCaptain v2 for {{project}}.\n'
+    )
+    const botDir = join(tmpHome, '.orca', 'bots', 'captain-alpha')
+    mkdirSync(botDir, { recursive: true })
+    writeFileSync(join(botDir, 'bot.json'), JSON.stringify({ id: 'bot-alpha', name: 'Captain (alpha)', agent: 'claude' }))
+    writeFileSync(join(botDir, 'SOUL.md'), 'Captain v1.\n\n<!-- orca-agent-packs:bot=captain pack=old project=alpha -->\n')
+    writeFileSync(join(botDir, 'MEMORY.md'), 'run_id=run_keep\n')
+    const otherBotDir = join(tmpHome, '.orca', 'bots', 'hand-made')
+    mkdirSync(otherBotDir, { recursive: true })
+    writeFileSync(join(otherBotDir, 'bot.json'), JSON.stringify({ id: 'bot-hand', name: 'Hand made', agent: 'claude' }))
+    writeFileSync(join(otherBotDir, 'SOUL.md'), 'Untagged soul.\n')
+
+    const host = mockHost({
+      settings: { packUrls: packDir },
+      results: { 'workspace.list': { workspaces: [], truncated: false } }
+    })
+    const worker = await mountWorker(main, { host })
+    await worker.request('packs.sync', {})
+
+    const soul = readFileSync(join(botDir, 'SOUL.md'), 'utf8')
+    assert.ok(soul.includes('Captain v2 for alpha.'))
+    assert.ok(soul.includes('project=alpha -->'))
+    assert.ok(readFileSync(join(botDir, 'skills', 'github-git', 'SKILL.md'), 'utf8').includes('Git v2.'))
+    assert.equal(readFileSync(join(botDir, 'MEMORY.md'), 'utf8'), 'run_id=run_keep\n')
+    assert.equal(readFileSync(join(otherBotDir, 'SOUL.md'), 'utf8'), 'Untagged soul.\n')
+
+    writeFileSync(join(botDir, 'SOUL.md'), `${soul}\nlocal note\n`)
+    await worker.request('packs.sync', {})
+    assert.ok(readFileSync(join(botDir, 'SOUL.md'), 'utf8').includes('local note'))
+
+    writeFileSync(join(packDir, 'skills', 'github-git', 'SKILL.md'), '---\nname: github-git\n---\nGit v3.\n')
+    await worker.request('packs.sync', {})
+    assert.ok(readFileSync(join(botDir, 'skills', 'github-git', 'SKILL.md'), 'utf8').includes('Git v3.'))
+    await worker.deactivate()
+  } finally {
+    process.env.HOME = prevEnv.HOME
+    process.env.USERPROFILE = prevEnv.USERPROFILE
+    process.env.ORCA_AGENT_PACKS_SKIP_BOT_CLI = prevEnv.ORCA_AGENT_PACKS_SKIP_BOT_CLI
+    rmSync(tmpHome, { recursive: true, force: true })
+  }
+})
+
 test('fresh user gets bundled starter pack, Pack Bot onboarding works, and legacy Shipwright migrates cleanly', async () => {
   const tmpHome = mkdtempSync(join(tmpdir(), 'orca-onboarding-test-'))
   const prevEnv = {
