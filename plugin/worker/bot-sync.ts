@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import {
   cpSync,
   existsSync,
@@ -175,6 +176,51 @@ export function renderBotSoulForProject(
   return `${body}${projectNote}${footer}\n`
 }
 
+const BOT_SYNC_MARKER = '.orca-pack-sync.json'
+
+function hashDirInto(hash: ReturnType<typeof createHash>, dir: string, rel = ''): void {
+  for (const entry of readdirSync(join(dir, rel), { withFileTypes: true }).sort((a, b) =>
+    a.name.localeCompare(b.name)
+  )) {
+    const childRel = rel ? `${rel}/${entry.name}` : entry.name
+    if (entry.isDirectory()) {
+      hashDirInto(hash, dir, childRel)
+    } else if (entry.isFile()) {
+      hash.update(`\0${childRel}\0`)
+      hash.update(readFileSync(join(dir, childRel)))
+    }
+  }
+}
+
+export function botTemplateFingerprint(args: {
+  bot: PackBot
+  packDir: string
+  project?: { name: string; path?: string }
+  agents?: readonly PackAgent[]
+}): string {
+  const { bot, packDir, project, agents } = args
+  const hash = createHash('sha256')
+  hash.update(renderBotSoulForProject(bot, project, agents))
+  hash.update(JSON.stringify([bot.harness, bot.model ?? '', bot.effort ?? '', bot.skills]))
+  for (const skill of bot.skills) {
+    const src = join(packDir, 'skills', skill)
+    hash.update(`\0skill:${skill}\0`)
+    if (existsSync(src)) hashDirInto(hash, src)
+  }
+  return hash.digest('hex')
+}
+
+export function readBotSyncFingerprint(botHomeDir: string): string | null {
+  try {
+    const parsed = JSON.parse(readFileSync(join(botHomeDir, BOT_SYNC_MARKER), 'utf8')) as {
+      fingerprint?: unknown
+    }
+    return typeof parsed.fingerprint === 'string' ? parsed.fingerprint : null
+  } catch {
+    return null
+  }
+}
+
 export interface SyncBotResult {
   synced: boolean
   botFolder: string
@@ -289,6 +335,12 @@ export function syncPackBotToHome(args: {
       writtenPaths.push(rel)
     }
   }
+
+  writeFileSync(
+    join(botHomeDir, BOT_SYNC_MARKER),
+    `${JSON.stringify({ fingerprint: botTemplateFingerprint({ bot, packDir, project, agents }) }, null, 2)}\n`,
+    'utf8'
+  )
 
   return {
     synced: true,

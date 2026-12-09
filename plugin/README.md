@@ -147,6 +147,7 @@ Packs are evaluated in **configured list order**, with the **Primary pack** at i
 ## Creating & Editing Packs
 
 - Click **Create a new pack** in the **Packs** tab to scaffold a valid local pack folder (with optional `git init` + initial commit) pre-populated with `pack-bot`, `captain`, `coder`, `reviewer`, `researcher`, and starter skills.
+- **Existing bots stay current:** after every pack sync, each installed bot whose `SOUL.md` carries an `orca-agent-packs:bot=<slug>` tag is re-applied from its winning pack template (`SOUL.md`, skills, harness settings, automations) whenever the rendered template changed. `MEMORY.md`, `bot.json`, and the bot name are never touched; untagged bots are left alone.
 - Edits to local folder packs save directly to disk (and commit automatically if the folder is a Git repo). Edits to writable Git packs commit and push (or open and squash-merge a PR on protected GitHub branches), queuing offline changes as pending sync.
 
 ## Optional Integrations & Multi-Host Support
