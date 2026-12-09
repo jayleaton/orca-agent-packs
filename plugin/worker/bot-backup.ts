@@ -587,7 +587,14 @@ export function restoreSnapshotToHome(args: {
     rmSync(join(botHomeDir, 'skills'), { recursive: true, force: true })
   }
   for (const [rel, entry] of Object.entries(snapshot.files)) {
-    if (rel.includes('..') || rel.startsWith('/') || ORCA_GENERATED_FILES.has(rel)) continue
+    if (
+      rel.split(/[\\/]/).some((seg) => seg === '..' || seg === '') ||
+      /^[a-zA-Z]:/.test(rel) ||
+      ORCA_GENERATED_FILES.has(rel) ||
+      HARNESS_DIRS.has(rel.split(/[\\/]/)[0])
+    ) {
+      continue
+    }
     const abs = join(botHomeDir, rel)
     mkdirSync(dirname(abs), { recursive: true })
     writeFileSync(abs, entry.enc === 'base64' ? Buffer.from(entry.data, 'base64') : entry.data)
