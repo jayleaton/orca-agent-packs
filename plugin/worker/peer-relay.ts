@@ -79,9 +79,15 @@ export function parseEnvironmentList(raw: OrcaJsonResult): PairedEnvironment[] {
 
 export class RelayNotInterceptedError extends Error {}
 
+/** Peers whose Agent Packs build could not take relay messages, keyed by that build, so later cycles skip them. */
+const outdatedPeerBuilds = new Map<string, string>()
+
+const OUTDATED_DETAIL = 'Update Agent Packs on this machine to enable bot backups.'
+
 export class PeerRelaySession {
   handle: string | null = null
   pluginKey = 'local.agent-packs'
+  build = ''
 
   constructor(
     private readonly run: OrcaJsonRunner,
@@ -92,11 +98,26 @@ export class PeerRelaySession {
     const plugins = await this.run(['plugin', 'list', '--environment', this.env.name, '--json'], 8000).catch(() => null)
     if (!plugins?.ok) return { ok: false, status: 'offline', detail: 'Orca on this machine is not reachable.' }
     const list =
-      (plugins.json?.result as { plugins?: { pluginKey: string; status?: string; hasWorker?: boolean }[] } | undefined)
-        ?.plugins ?? []
+      (
+        plugins.json?.result as
+          | {
+              plugins?: {
+                pluginKey: string
+                version?: string
+                isDev?: boolean
+                devChangeCount?: number
+                source?: { contentHash?: string } | null
+              }[]
+            }
+          | undefined
+      )?.plugins ?? []
     const packs = list.find((p) => /(^|\.)agent-packs$/.test(p.pluginKey))
     if (!packs) return { ok: false, status: 'no-plugin', detail: 'Agent Packs is not installed on this machine.' }
     this.pluginKey = packs.pluginKey
+    this.build = [packs.version ?? '', packs.source?.contentHash ?? '', packs.isDev ? `dev${packs.devChangeCount ?? ''}` : ''].join(':')
+    if (outdatedPeerBuilds.get(this.env.name) === this.build) {
+      return { ok: false, status: 'needs-update', detail: OUTDATED_DETAIL }
+    }
     const worktrees = await this.run(['worktree', 'list', '--environment', this.env.name, '--json'], 8000).catch(() => null)
     const rows =
       ((worktrees?.json?.result as { worktrees?: { id: string; displayName?: string }[] } | undefined)?.worktrees ??
@@ -141,7 +162,10 @@ export class PeerRelaySession {
       ],
       20_000
     )
-    if (res.ok) throw new RelayNotInterceptedError('Peer agent-packs does not support bot backups yet.')
+    if (res.ok) {
+      outdatedPeerBuilds.set(this.env.name, this.build)
+      throw new RelayNotInterceptedError(OUTDATED_DETAIL)
+    }
     const error = res.json?.error as { code?: string; data?: { reason?: string } } | undefined
     const reply = decodeRelayReply(error?.data?.reason)
     if (!reply) throw new Error(`Relay failed: ${error?.code ?? 'unknown error'}`)
@@ -212,39 +236,38 @@ export async function replicateWithPeers(args: {
   const open: OpenPeer[] = []
   const statuses: BotBackupPeerStatus[] = []
 
-  for (const env of args.peers) {
-    const session = new PeerRelaySession(args.run, env)
-    const status: BotBackupPeerStatus = { name: env.name, status: 'ok', backups: 0, checkedAt: Date.now() }
-    statuses.push(status)
-    try {
-      const opened = await session.open()
-      if (!opened.ok) {
-        status.status = opened.status
-        status.detail = opened.detail
-        continue
+  await Promise.all(
+    args.peers.map(async (env) => {
+      const session = new PeerRelaySession(args.run, env)
+      const status: BotBackupPeerStatus = { name: env.name, status: 'ok', backups: 0, checkedAt: Date.now() }
+      statuses.push(status)
+      try {
+        const opened = await session.open()
+        if (!opened.ok) {
+          status.status = opened.status
+          status.detail = opened.detail
+          return
+        }
+        const claims: RelayClaimEntry[] = []
+        let peerRuntimeId = env.runtimeId ?? ''
+        for (let page = 0; page < 50; page++) {
+          const reply = await session.send({ op: 'hello', from: args.me, page })
+          if (!reply.ok) throw new Error(reply.error ?? 'hello failed')
+          peerRuntimeId = reply.rt ?? peerRuntimeId
+          claims.push(...(reply.claims ?? []))
+          if (!reply.more) break
+        }
+        status.backups = claims.length
+        open.push({ session, status, peerRuntimeId, claims })
+      } catch (error) {
+        status.status = error instanceof RelayNotInterceptedError ? 'needs-update' : 'error'
+        status.detail = error instanceof Error ? error.message : String(error)
+        await session.close()
       }
-      const claims: RelayClaimEntry[] = []
-      let peerRuntimeId = env.runtimeId ?? ''
-      for (let page = 0; page < 50; page++) {
-        const reply = await session.send({ op: 'hello', from: args.me, page })
-        if (!reply.ok) throw new Error(reply.error ?? 'hello failed')
-        peerRuntimeId = reply.rt ?? peerRuntimeId
-        claims.push(...(reply.claims ?? []))
-        if (!reply.more) break
-      }
-      status.backups = claims.length
-      open.push({ session, status, peerRuntimeId, claims })
-    } catch (error) {
-      status.status = error instanceof RelayNotInterceptedError ? 'needs-update' : 'error'
-      status.detail =
-        error instanceof RelayNotInterceptedError
-          ? 'Update Agent Packs on this machine to enable bot backups.'
-          : error instanceof Error
-            ? error.message
-            : String(error)
-      await session.close()
-    }
-  }
+    })
+  )
+  statuses.sort((a, b) => a.name.localeCompare(b.name))
+  open.sort((a, b) => a.status.name.localeCompare(b.status.name))
 
   try {
     // Pass 1: learn newer claims and pull fresher backups of bots a peer runs.

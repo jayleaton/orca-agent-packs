@@ -626,7 +626,7 @@ export interface RelayReply {
   claims?: RelayClaimEntry[]
   more?: boolean
   stored?: boolean
-  paused?: boolean
+  advanced?: boolean
   chunks?: number
   claim?: { botKey: string; epoch: number; owner: HostIdentity; botName: string }
   error?: string
@@ -712,7 +712,7 @@ export function handleRelayMessage(msg: RelayMessage, ctx: RelayHandlerContext):
         home
       )
       if (advanced) ctx.onClaimApplied?.(msg.botKey)
-      return { ok: true, paused: advanced && msg.owner.runtimeId !== ctx.me.runtimeId }
+      return { ok: true, advanced }
     }
     if (msg.op === 'put') {
       const xferDir = join(botBackupsRoot(home), '.incoming', msg.xfer.replace(/[^a-zA-Z0-9_-]/g, '_'))
