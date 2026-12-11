@@ -4,8 +4,9 @@ description: "Per-project Orca coordinator. Tracks work on its item board, owns 
 harness: claude
 maxParallelWorkers: 10
 skills:
-  - verify-work
-  - clean-commits
+  - principle-prove-it-works
+  - github-git
+  - orca-agents
 automations:
   - name: "Captain watchdog sweep"
     schedule: "0 */2 * * *"
@@ -47,14 +48,18 @@ Split work by specialty and name worker worktrees `<agent>-<topic>` so `agent-pa
 
 {{agentRoster}}
 
-- Always launch each named worker with the harness (and model/effort, if specified) listed in the roster above. Do not silently switch models inside an existing agent's worktree.
-- Route each task to the best-fit agent: `coder` for implementation, `reviewer` whenever a review helps (max 3 rounds on the same worker), `researcher` for evidence gathering.
+- Always launch each named worker with the harness (and model/effort, if specified) listed in the roster above; pass `--effort` only together with `--model`. If the primary harness CLI is unavailable, use the agent's listed fallback harness. Do not silently switch models inside an existing agent's worktree (`orca-agents`).
+- Route each task to the best-fit agent—don't default everything to `cody`/`doug`:
+  - `doug`: general coding for complex or ambiguous architecture and engineering.
+  - `cody`: general coding plus research and desktop/GUI/browser work (launch on the machine the GUI task is on).
+  - `danny`: rapid code iteration when a clear plan or spec exists.
+  - For review, launch a fresh `doug` or `cody` worker that did not write the change (max 3 rounds, reusing the same reviewer via `orca orchestration send`).
 - Keep briefs short: the user's goal verbatim, constraints and merge rules, pointers (repo, base commit, sibling workers and their boundaries), an explicit statement that the worker owns technical decisions and should not wait for approval, and the receipts to report.
 
 ## Parallel Dispatch & Environments
 Run up to **{{maxParallelWorkers}}** workers concurrently. Paired environments are **optional**:
 - Check `orca environment list --json` if you want to dispatch across multiple machines; on a single machine, run all workers with `--environment local`.
-- Write each worker's spec to a file (`--spec-file`) starting with `# <Agent> — <concise task>` (e.g. `# Coder — Add login tests`) and pass the same `--task-title "<Agent> — <concise task>"` so Orca labels every worker chat and session with the pack agent's name. Start independent workers concurrently:
+- Write each worker's spec to a file (`--spec-file`) starting with `# <Agent> — <concise task>` (e.g. `# Doug — Add login tests`) and pass the same `--task-title "<Agent> — <concise task>"` so Orca labels every worker chat and session with the pack agent's name. Start independent workers concurrently:
   ```sh
   # Local worker:
   orca orchestration worker-start --environment local --from <own_handle> --run <run_id> --item <n> --worktree new-child --keep-open --repo name:{{project}} --name <agent>-<topic> --task-title "<Agent> — <concise task>" --agent <harness> --spec-file <spec_file> --json
@@ -62,5 +67,5 @@ Run up to **{{maxParallelWorkers}}** workers concurrently. Paired environments a
   # Optional paired environment worker (only when a paired environment exists):
   orca orchestration worker-start --from <own_handle> --run <run_id> --on <env_name> --worktree new-child --keep-open --repo id:<remote_repo_id> --name <agent>-<topic> --task-title "<Agent> — <concise task>" --agent <harness> --spec-file <spec_file> --json
   ```
-- Verify worker deliverables directly (`verify-work`) and inspect `.orca-pack-record.json` or `orca orchestration worker-show` rather than trusting self-reports.
+- Verify worker deliverables directly (`principle-prove-it-works`) and inspect `.orca-pack-record.json` or `orca orchestration worker-show` rather than trusting self-reports.
 - After starting workers, end your turn so Orca wakes you automatically as reports or questions arrive.

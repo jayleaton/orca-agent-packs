@@ -22,8 +22,8 @@ orca plugin install ./plugin
 
 - **Zero-config starter pack:** A new installation with no configured packs automatically loads the bundled `starter-pack` (`plugin/starter-pack/`), containing:
   - **Bots:** `pack-bot` (**Pack Bot**) and `captain` (**Captain**)
-  - **Agents:** `coder`, `reviewer`, and `researcher` (using standard harness defaults — no private models, skills, or hosts)
-  - **Skills:** `verify-work`, `clean-commits`, and `code-review`
+  - **Agents:** `cody` (coding + research + computer/browser use), `doug` (complex/ambiguous engineering), and `danny` (rapid iteration on a clear plan), using portable harness defaults with fallbacks — no private models or hosts
+  - **Skills:** the full skill set those agents use, adapted for Orca: `principle-prove-it-works`, `diagnose`, `improve-codebase-architecture`, `davit`, `github-git`, `native-first-tools`, `playwright-cli`, `new-pattern-project`, `typesafe-ai`, `expert-rnd`, `recipe-levers`, `agentic-harness-design`, and `orca-agents`
 - **Pack Bot onboarding ("Do you want to set up Pack Bot?"):**
   - When Pack Bot is not installed yet (and the prompt has not been dismissed), the top of the **Agent Packs** panel displays **"Do you want to set up Pack Bot?"** with **Set up Pack Bot** and **Not now**.
   - Clicking **Not now** hides the prompt and leaves a **Set up Pack Bot** action in the **Bots** tab so you can return later. Once Pack Bot exists, the prompt never appears again and the **Bots** tab shows a **Pack Bot installed** card.
@@ -53,7 +53,7 @@ Optional JSON object at the pack root:
   "version": "1.0.0",
   "upstreamUrl": "https://github.com/org/template-pack.git",
   "updatePolicy": "notify",
-  "pinnedAgents": ["coder"],
+  "pinnedAgents": ["doug"],
   "pinnedBots": ["captain"],
   "botProjectLinks": {
     "captain-my-app": {
@@ -76,16 +76,16 @@ YAML frontmatter followed by Markdown instructions:
 
 ```yaml
 ---
-name: "Coder"                 # Display name (defaults to folder name)
-description: "Implementation agent"
+name: "Doug"                  # Display name (defaults to folder name)
+description: "General coding agent"
 harness: claude               # Required. Orca harness id: claude, codex, antigravity, opencode, ...
 model: "optional-model-id"    # Optional; omit to use harness default
 effort: high                  # Optional: low | medium | high | xhigh | max
 fallbacks:                    # Optional fallback harnesses if primary CLI is absent
   - harness: codex
 skills:                       # Optional list of skill folder names from skills/
-  - verify-work
-  - clean-commits
+  - principle-prove-it-works
+  - github-git
 mcp:                          # Optional per-agent MCP servers
   docs:
     url: https://mcp.example.com/mcp
@@ -112,7 +112,7 @@ model: "optional-model-id"    # Optional; omit to use harness default
 effort: medium                # Optional
 maxParallelWorkers: 10        # Optional positive integer (defaults to 15)
 skills:
-  - verify-work
+  - principle-prove-it-works
 automations:                  # Optional scheduled Orca automations
   - name: "Captain watchdog sweep"
     schedule: "0 */2 * * *"
@@ -146,7 +146,7 @@ Packs are evaluated in **configured list order**, with the **Primary pack** at i
 
 ## Creating & Editing Packs
 
-- Click **Create a new pack** in the **Packs** tab to scaffold a valid local pack folder (with optional `git init` + initial commit) pre-populated with `pack-bot`, `captain`, `coder`, `reviewer`, `researcher`, and starter skills.
+- Click **Create a new pack** in the **Packs** tab to scaffold a valid local pack folder (with optional `git init` + initial commit) pre-populated with `pack-bot`, `captain`, `cody`, `doug`, `danny`, and their skills.
 - **Existing bots stay current:** after every pack sync, each installed bot whose `SOUL.md` carries an `orca-agent-packs:bot=<slug>` tag is re-applied from its winning pack template (`SOUL.md`, skills, harness settings, automations) whenever the rendered template changed. `MEMORY.md`, `bot.json`, and the bot name are never touched; untagged bots are left alone.
 - Edits to local folder packs save directly to disk (and commit automatically if the folder is a Git repo). Edits to writable Git packs commit and push (or open and squash-merge a PR on protected GitHub branches), queuing offline changes as pending sync.
 

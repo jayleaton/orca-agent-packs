@@ -1683,8 +1683,8 @@ test('agy shim is a no-op without Agent Storage and installs cleanly when Agent 
     // Shell builder guards PATH prepend with `-x "$HOME/.orca-packs/bin/agy"`.
     const cmd = buildPackLaunchCommand({
       agent: {
-        slug: 'coder',
-        name: 'Coder',
+        slug: 'doug',
+        name: 'Doug',
         description: '',
         harness: 'antigravity',
         fallbacks: [],
@@ -1896,7 +1896,7 @@ test('fresh user gets bundled starter pack, Pack Bot onboarding works, and legac
     const starterDir = resolveStarterPackDir()
     const starterVal = validatePackDir(starterDir)
     assert.equal(starterVal.valid, true)
-    assert.ok(starterVal.agentCount >= 3)
+    assert.equal(starterVal.agentCount, 3)
     assert.ok(starterVal.botCount >= 2)
     assert.ok(starterVal.skillCount >= 3)
 
@@ -1961,7 +1961,7 @@ test('fresh user gets bundled starter pack, Pack Bot onboarding works, and legac
     const soul = readFileSync(join(newBotDir, 'SOUL.md'), 'utf8')
     assert.ok(soul.includes('Pack Bot'))
     assert.ok(soul.includes('<!-- orca-agent-packs:bot=pack-bot pack=starter-pack -->'))
-    assert.ok(existsSync(join(newBotDir, 'skills', 'verify-work', 'SKILL.md')))
+    assert.ok(existsSync(join(newBotDir, 'skills', 'principle-prove-it-works', 'SKILL.md')))
 
     await worker.deactivate()
 
@@ -2134,11 +2134,15 @@ test('validates packs on add, supports local folders and scaffolding, and resolv
     assert.equal(created.snapshot.packs[1].slug, STARTER_PACK_SLUG)
     assert.equal(created.snapshot.packs[1].isPrimary, false)
 
-    // Primary pack wins deterministic collision for `coder`.
-    const coderAgent = created.snapshot.agents.find((a) => a.slug === 'coder')
-    assert.equal(coderAgent?.packSlug, 'my-custom-pack')
-    assert.deepEqual(coderAgent?.overriddenPacks, [STARTER_PACK_SLUG])
-    assert.ok(created.snapshot.agentCollisions.some((c) => c.slug === 'coder' && c.winnerPack === 'my-custom-pack'))
+    // Primary pack wins deterministic collision for `doug`.
+    assert.deepEqual(
+      [...new Set(created.snapshot.agents.map((a) => a.slug))].sort(),
+      ['cody', 'danny', 'doug']
+    )
+    const dougAgent = created.snapshot.agents.find((a) => a.slug === 'doug')
+    assert.equal(dougAgent?.packSlug, 'my-custom-pack')
+    assert.deepEqual(dougAgent?.overriddenPacks, [STARTER_PACK_SLUG])
+    assert.ok(created.snapshot.agentCollisions.some((c) => c.slug === 'doug' && c.winnerPack === 'my-custom-pack'))
 
     // Promoting starter-pack to primary flips the winner deterministically.
     const flipped = (await worker.request('packs.setPrimaryPack', {
@@ -2149,24 +2153,24 @@ test('validates packs on add, supports local folders and scaffolding, and resolv
     }
     assert.equal(flipped.packs[0].slug, STARTER_PACK_SLUG)
     assert.equal(flipped.packs[0].isPrimary, true)
-    const flippedCoder = flipped.agents.find((a) => a.slug === 'coder')
-    assert.equal(flippedCoder?.packSlug, STARTER_PACK_SLUG)
-    assert.deepEqual(flippedCoder?.overriddenPacks, ['my-custom-pack'])
+    const flippedDoug = flipped.agents.find((a) => a.slug === 'doug')
+    assert.equal(flippedDoug?.packSlug, STARTER_PACK_SLUG)
+    assert.deepEqual(flippedDoug?.overriddenPacks, ['my-custom-pack'])
 
     // Editing an agent in a local folder pack writes directly to disk & commits.
     const saved = (await worker.request('packs.saveAgent', {
       packSlug: 'my-custom-pack',
-      originalSlug: 'coder',
-      slug: 'coder',
-      name: 'Custom Coder',
+      originalSlug: 'doug',
+      slug: 'doug',
+      name: 'Custom Doug',
       description: 'Edited locally',
       harness: 'claude',
-      skills: ['verify-work'],
+      skills: ['principle-prove-it-works'],
       mcp: {},
       instructions: 'Custom local instructions.'
     })) as { pushed: boolean }
     assert.equal(saved.pushed, true)
-    const editedDisk = readFileSync(join(customDir, 'agents', 'coder', 'agent.md'), 'utf8')
+    const editedDisk = readFileSync(join(customDir, 'agents', 'doug', 'agent.md'), 'utf8')
     assert.ok(editedDisk.includes('Custom local instructions.'))
 
     // Direct scaffoldNewPack refuses non-empty folder.
@@ -2976,7 +2980,7 @@ test('backs up pack bots to paired machines, takes over on a peer, and pauses th
       'SOUL.md': 'Captain for demo.\n<!-- orca-agent-packs:bot=captain pack=demo project=demo -->\n',
       'MEMORY.md': '# Memory\n- 2026-12-01 | project=demo | run_id=run_abc123 (Captain durable Run)\n- 2026-12-02 prefers squash merges\n',
       'memory/decisions.md': 'Use Postgres.\n',
-      'skills/verify-work/SKILL.md': 'verify\n',
+      'skills/principle-prove-it-works/SKILL.md': 'verify\n',
       '.env': 'TOKEN=secret\n',
       'AGENTS.md': 'generated\n'
     })
@@ -2991,7 +2995,7 @@ test('backs up pack bots to paired machines, takes over on a peer, and pauses th
     assert.ok(onPeer!.files['MEMORY.md'].data.includes('prefers squash merges'))
     assert.equal(onPeer!.files['MEMORY.md'].data.includes('run_id=run_'), false)
     assert.ok(onPeer!.files['memory/decisions.md'])
-    assert.ok(onPeer!.files['skills/verify-work/SKILL.md'])
+    assert.ok(onPeer!.files['skills/principle-prove-it-works/SKILL.md'])
     assert.equal(onPeer!.files['.env'], undefined)
     assert.equal(onPeer!.files['AGENTS.md'], undefined)
     assert.deepEqual(onPeer!.openItems.map((i) => i.title), ['Ship login'])
@@ -3013,7 +3017,7 @@ test('backs up pack bots to paired machines, takes over on a peer, and pauses th
     assert.equal(restored, true)
     assert.ok(readFileSync(join(devBotDir, 'MEMORY.md'), 'utf8').includes('prefers squash merges'))
     assert.ok(readFileSync(join(devBotDir, 'SOUL.md'), 'utf8').includes('Captain for demo.'))
-    assert.ok(existsSync(join(devBotDir, 'skills', 'verify-work', 'SKILL.md')))
+    assert.ok(existsSync(join(devBotDir, 'skills', 'principle-prove-it-works', 'SKILL.md')))
     assert.deepEqual(readBotLineage(devBotDir), { botKey, epoch: 2 })
     assert.equal(readOwnership(devBox.home)[botKey]?.owner.name, 'devbox')
     assert.equal(devBox.service.state().entries[0]?.role, 'primary')
