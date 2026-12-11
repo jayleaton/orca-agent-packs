@@ -157,14 +157,14 @@ export function matchAgentByLabel(
   const normalized = label.trim().toLowerCase()
   if (!normalized) return null
 
-  // Check whole label and the last path segment (e.g. "feat/coder-auth" -> "coder-auth").
+  // Check whole label and the last path segment (e.g. "feat/doug-auth" -> "doug-auth").
   const segments = [normalized]
   const lastSlash = normalized.lastIndexOf('/')
   if (lastSlash >= 0 && lastSlash + 1 < normalized.length) {
     segments.push(normalized.slice(lastSlash + 1))
   }
 
-  // Longest slug first so "coder-fast" matches before "coder".
+  // Longest slug first so "doug-fast" matches before "doug".
   const sorted = [...agents].sort((a, b) => b.slug.length - a.slug.length)
   for (const agent of sorted) {
     const harnessMatches =

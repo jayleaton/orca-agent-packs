@@ -104,9 +104,9 @@
       {
         "key": "defaultAgent",
         "title": "Default pack agent",
-        "description": "Optional agent slug (for example: coder) used by the command palette when no agent is selected in the panel.",
+        "description": "Optional agent slug (for example: doug) used by the command palette when no agent is selected in the panel.",
         "type": "string",
-        "placeholder": "coder",
+        "placeholder": "doug",
         "default": ""
       }
     ]
