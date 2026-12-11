@@ -633,7 +633,7 @@ async function saveSkillDraft(): Promise<void> {
   if (!draft) return
   const slug = slugifyClient(draft.slug)
   if (!slug) {
-    set(notice, { tone: 'danger', title: 'Missing skill name', text: 'Enter a skill slug (e.g. code-review).' })
+    set(notice, { tone: 'danger', title: 'Missing skill name', text: 'Enter a skill slug (e.g. github-git).' })
     return
   }
   set(savingEditor, true)
@@ -1522,7 +1522,7 @@ function AgentEditor({
 
         <Input
           label="Name"
-          placeholder="Coder"
+          placeholder="Doug"
           value={draft.name}
           disabled={saving}
           onChange={(value) =>
@@ -1534,8 +1534,8 @@ function AgentEditor({
         />
 
         <Input
-          label="Slug (worktree prefix, e.g. coder-*)"
-          placeholder="coder"
+          label="Slug (worktree prefix, e.g. doug-*)"
+          placeholder="doug"
           value={draft.slug}
           disabled={saving}
           onChange={(value) => updateDraft({ slug: value })}
@@ -2670,7 +2670,7 @@ function SkillEditor({ draft, saving }: { draft: SkillEditorDraft; saving: boole
       <Stack gap="sm">
         <Input
           label="Skill slug"
-          placeholder="e.g. code-review"
+          placeholder="e.g. github-git"
           value={draft.slug}
           disabled={saving}
           onChange={(value) => set(skillEditorDraft, { ...draft, slug: value })}
@@ -2779,7 +2779,7 @@ function NewPackCreator({ draft, saving }: { draft: NewPackDraft; saving: boolea
   return (
     <Card
       title="Create a new pack"
-      description="Scaffolds a valid pack with Pack Bot, Captain, Coder, Reviewer, Researcher, and skills."
+      description="Scaffolds a valid pack with Pack Bot, Captain, Cody, Doug, Danny, and their skills."
     >
       <Stack gap="sm">
         <Input
@@ -2983,7 +2983,7 @@ export default function Panel() {
                   <Text muted size="xs">
                     Orchestration:{' '}
                     <Code>
-                      orca orchestration worker-start --worktree new-child --keep-open --name coder-task --agent claude --spec "..."
+                      orca orchestration worker-start --worktree new-child --keep-open --name doug-task --agent claude --spec "..."
                     </Code>
                   </Text>
 

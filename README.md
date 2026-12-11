@@ -25,14 +25,14 @@ An Orca plugin that lets you define portable named agents, bot templates, skills
    orca plugin install ~/.orca-plugins/orca-agent-packs/plugin
    ```
 3. Open the **Agent Packs** sidebar panel:
-   - You immediately get the bundled **Starter Pack** (`Pack Bot`, `Captain`, `Coder`, `Reviewer`, `Researcher`, and starter skills) using standard harness defaults.
+   - You immediately get the bundled **Starter Pack** (`Pack Bot`, `Captain`, `Cody`, `Doug`, `Danny`, and their skills) using portable harness defaults.
    - Click **Set up Pack Bot** on the onboarding prompt (and confirm once in Orca's **New bot** dialog) so Pack Bot can commission and verify per-project Captain bots when you ask (e.g. *"Captain for my-repo"*).
 4. Add your own packs in the **Packs** tab:
    - Paste any Git URL (GitHub, GitLab, Bitbucket, self-hosted; HTTPS or SSH, public or private via your git credentials) or any local folder path.
    - Or click **Create a new pack** to scaffold a valid local pack you can edit right away.
    - Use **Set as primary** to control priority. When two packs define the same agent or bot slug, the **Primary pack wins** (followed by pack list order).
 5. Launch a pack agent:
-   - From **Orchestration**: `orca orchestration worker-start --worktree new-child --repo <project> --name coder-task --agent claude --spec "..."`
+   - From **Orchestration**: `orca orchestration worker-start --worktree new-child --repo <project> --name doug-task --agent claude --spec "..."`
    - From the **Agent Packs** sidebar panel: click **Run \<agent\> here** or **Apply (Chat)**
    - From the **Command Palette**: run **Launch agent from pack…**
 
