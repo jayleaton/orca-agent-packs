@@ -166,7 +166,7 @@ export function registerPendingBotIntent(
   const current = readPendingBotIntents(home).filter(
     (item) =>
       item.botName.toLowerCase() !== cleanBotName.toLowerCase() &&
-      (!cleanProject || item.projectName?.toLowerCase() !== cleanProject.toLowerCase())
+      (!cleanProject || item.templateSlug !== cleanTemplate || item.projectName?.toLowerCase() !== cleanProject.toLowerCase())
   )
   current.push(intent)
   writePendingBotIntents(current, home)
@@ -179,10 +179,6 @@ export function removePendingBotIntent(intentId: string, home = homedir()): void
   if (next.length !== current.length) {
     writePendingBotIntents(next, home)
   }
-}
-
-export function clearAllPendingBotIntents(home = homedir()): void {
-  writePendingBotIntents([], home)
 }
 
 export function toPendingCaptainSetup(intent: PendingBotIntent | null): PendingCaptainSetup | null {
@@ -210,42 +206,20 @@ export function matchInstalledBotForIntent(
   existingLinkedFolders?: ReadonlySet<string>
 ) {
   const targetName = intent.botName.trim().toLowerCase()
-  const exactName = installed.find((b) => b.name.trim().toLowerCase() === targetName)
-  if (exactName) return exactName
-
-  const expectedSlug = slugify(intent.botName)
-  const exactFolder = installed.find((b) => b.folder.toLowerCase() === expectedSlug)
-  if (exactFolder) return exactFolder
-
   const knownIds = new Set(intent.existingBotIds ?? [])
-  const newBots = installed.filter((b) => !knownIds.has(b.id))
-  if (intent.projectName) {
-    const projSlug = slugify(intent.projectName)
-    const matchingNew = newBots.find(
-      (b) =>
-        b.folder.toLowerCase() === projSlug ||
-        b.folder.toLowerCase() === `captain-${projSlug}` ||
-        b.folder.toLowerCase().includes(projSlug)
-    )
-    if (matchingNew) return matchingNew
-
-    const unlinkedExactProj = installed.find(
-      (b) =>
-        !existingLinkedFolders?.has(b.folder.toLowerCase()) &&
-        (b.folder.toLowerCase() === projSlug || b.folder.toLowerCase() === `captain-${projSlug}`)
-    )
-    if (unlinkedExactProj) return unlinkedExactProj
-  } else if (newBots.length >= 1) {
-    if (intent.acceptAnyNewBot) {
-      return newBots[0]
-    }
-    if (newBots.length === 1) {
-      const tplSlug = slugify(intent.templateSlug)
-      if (newBots[0].folder.toLowerCase().includes(tplSlug)) {
-        return newBots[0]
-      }
-    }
-  }
+  const eligible = installed.filter((bot) =>
+    !intent.projectName || intent.restoreBackupKey ||
+    (!knownIds.has(bot.id) && !bot.syncedBotSlug && !existingLinkedFolders?.has(bot.folder.toLowerCase()))
+  )
+  const exactName = eligible.find((bot) => bot.name.trim().toLowerCase() === targetName)
+  if (exactName) return exactName
+  // A project can have multiple templates. A shared project or folder suffix is not consent.
+  if (intent.projectName && !intent.restoreBackupKey) return undefined
+  const expectedSlug = slugify(intent.botName)
+  const exactFolder = eligible.find((bot) => bot.folder.toLowerCase() === expectedSlug)
+  if (exactFolder) return exactFolder
+  const newBots = eligible.filter((bot) => !knownIds.has(bot.id))
+  if (intent.acceptAnyNewBot && newBots.length === 1) return newBots[0]
   return undefined
 }
 
@@ -429,7 +403,7 @@ if (cmd === 'register') {
   const current = readJson(intentsFile, []).filter(
     (item) =>
       String(item.botName || '').toLowerCase() !== botName.toLowerCase() &&
-      (!projectName || String(item.projectName || '').toLowerCase() !== projectName.toLowerCase())
+      (!projectName || item.templateSlug !== templateSlug || String(item.projectName || '').toLowerCase() !== projectName.toLowerCase())
   )
   current.push(intent)
   writeJson(intentsFile, current)

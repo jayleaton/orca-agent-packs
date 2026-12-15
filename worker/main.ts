@@ -20,9 +20,9 @@ import { hasStandbyBanner } from './bot-backup'
 import { createBackupService } from './backup-service'
 import {
   appendBotIntentResult,
-  clearAllPendingBotIntents,
   ensureBotCli,
   matchInstalledBotForIntent,
+  readBotIntentResults,
   readPendingBotIntents,
   registerPendingBotIntent,
   removePendingBotIntent,
@@ -2090,8 +2090,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     packBotOnboardingDismissed = Boolean(dismissed)
     await orca.storage.set('packBotOnboardingDismissed', packBotOnboardingDismissed).catch(() => undefined)
     if (packBotOnboardingDismissed && pendingCaptain?.templateSlug === PACK_BOT_SLUG) {
-      clearAllPendingBotIntents()
-      pendingCaptain = null
+      cancelDisplayedIntent()
     }
     publishSnapshot()
     return buildSnapshot()
@@ -2651,6 +2650,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   }
 
+  const warnedIntents = new Set<string>()
   let inFlightIntentSync: Promise<boolean> | null = null
 
   function refreshPendingCaptainFromDisk(): PendingBotIntent[] {
@@ -2664,11 +2664,25 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         }
       }
     }
-    const nextPending = toPendingCaptainSetup(fresh[0] ?? null)
+    for (const id of warnedIntents) {
+      if (!fresh.some((item) => item.id === id)) warnedIntents.delete(id)
+    }
+    const current = fresh[0]
+    const nextPending = toPendingCaptainSetup(current ? {
+      ...current, harness: botsBySlug.get(current.templateSlug)?.harness ?? current.harness
+    } : null)
     const changed = JSON.stringify(pendingCaptain) !== JSON.stringify(nextPending)
     pendingCaptain = nextPending
     if (changed) publishSnapshot()
     return fresh
+  }
+
+  function cancelDisplayedIntent(): void {
+    const current = readPendingBotIntents().find((item) =>
+      item.createdAt === pendingCaptain?.createdAt && item.botName === pendingCaptain.botName
+    )
+    if (current) removePendingBotIntent(current.id)
+    refreshPendingCaptainFromDisk()
   }
 
   async function applySingleBotIntent(
@@ -2685,26 +2699,32 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const starterDir = resolveStarterPackDir()
       if (existsSync(starterDir)) {
         const starterLoaded = loadPackWithOverrides(starterDir, STARTER_PACK_SLUG, STARTER_PACK_URL)
-        template = starterLoaded.bots.find((b) => b.slug === wantedSlug) ?? starterLoaded.bots[0]
+        template = starterLoaded.bots.find((b) => b.slug === wantedSlug)
         packDir = starterDir
       }
     }
-    if (!template) {
-      template = listBots()[0]
-      packDir = template ? resolvePackDir(template.packSlug, template.packUrl) : ''
+    if (!template || !packDir || !existsSync(packDir) || hasStandbyBanner(matched.folderPath)) return false
+    // Orca owns the bot's agent. Writing a model config cannot change the agent chosen on the offer.
+    if (wanted.projectName && matched.agent !== template.harness) {
+      if (!warnedIntents.has(wanted.id)) {
+        warnedIntents.add(wanted.id)
+        const body = `Change the agent for "${matched.name}" from ${matched.agent} to ${template.harness} in Orca to finish setup.`
+        orca.log(body)
+        await orca.host.call('notifications.show', { title: 'Bot setup waiting', body }).catch(() => undefined)
+      }
+      return false
     }
-    if (!template || !packDir || !existsSync(packDir)) return false
 
     const botOverride: PackBot = {
       ...template,
       name: wanted.botName,
-      harness: wanted.harness || template.harness,
+      harness: wanted.projectName ? template.harness : wanted.harness || template.harness,
       ...(wanted.model ?? template.model ? { model: wanted.model ?? template.model } : {}),
       ...(wanted.effort ?? template.effort ? { effort: wanted.effort ?? template.effort } : {}),
       ...(wanted.maxParallelWorkers ?? template.maxParallelWorkers
         ? { maxParallelWorkers: wanted.maxParallelWorkers ?? template.maxParallelWorkers }
         : {}),
-      skills: wanted.skills && wanted.skills.length > 0 ? wanted.skills : template.skills,
+      skills: wanted.skills ?? template.skills,
       automations: wanted.automations ? wanted.automations : template.automations,
       soul: wanted.soul && wanted.soul.trim() ? wanted.soul : template.soul
     }
@@ -2779,7 +2799,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const greetBody =
         `Your Pack Bot template (SOUL.md, skills, and settings) has been applied by Agent Packs. ` +
         `Greet the user in one brief friendly message introducing yourself as Pack Bot and let them know ` +
-        `they can ask you to set up a Captain for any project (for example: "Captain for <repo>").`
+        `they can ask you to set up any bot template for a project (for example: "Set up Captain for <repo>").`
       void runOrcaCli([
         'orchestration',
         'send',
@@ -2934,14 +2954,19 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   orca.panels.handle('packs.prepareProjectCaptain', async (req) => {
     const cleanProject = req.projectName.trim()
     if (!cleanProject) throw new Error('Select a project first.')
-    const botName = req.botName.trim() || `Captain (${cleanProject})`
-    registerPendingBotIntent({
+    const template = botsBySlug.get(slugify(req.templateSlug))
+    if (!template) throw new Error(`Unknown pack bot: ${req.templateSlug}`)
+    const botName = req.botName.trim() || suggestedProjectBotName(template, cleanProject)
+    if (listInstalledOrcaBots().some((bot) => bot.name.toLowerCase() === botName.toLowerCase())) {
+      throw new Error(`A bot named "${botName}" already exists. Choose another name or sync the existing bot.`)
+    }
+    const intent = registerPendingBotIntent({
       botName,
-      templateSlug: req.templateSlug || 'captain',
+      templateSlug: template.slug,
       projectName: cleanProject,
       ...(req.repoPath ? { repoPath: req.repoPath } : {}),
       host: req.host || hostname(),
-      harness: req.harness || 'claude',
+      harness: template.harness,
       ...(req.model ? { model: req.model } : {}),
       ...(req.effort ? { effort: req.effort } : {}),
       ...(req.maxParallelWorkers ? { maxParallelWorkers: req.maxParallelWorkers } : {}),
@@ -2950,14 +2975,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       soul: req.soul
     })
     startBotsIntentWatcher()
-    // If a matching bot already exists, sync it immediately with zero extra steps.
-    const syncedNow = await tryAutoSyncPendingIntents()
-    if (syncedNow) {
+    await tryAutoSyncPendingIntents()
+    if (readBotIntentResults().some((result) => result.intentId === intent.id && !result.error)) {
       return {
         snapshot: buildSnapshot(),
         syncedImmediately: true,
         existingBotName: botName,
-        message: `Synced existing Captain "${botName}" for ${cleanProject}.`
+        message: `Synced bot "${botName}" for ${cleanProject}.`
       }
     }
     publishSnapshot()
@@ -2965,12 +2989,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       snapshot: buildSnapshot(),
       syncedImmediately: false,
       message:
-        `Watching ~/.orca/bots for "${botName}". Click New bot in Orca's Bots sidebar, enter Name: "${botName}" and Agent: "${req.harness}", and press Create — SOUL.md, skills, settings, and automations will sync automatically.`
+        `Watching ~/.orca/bots for "${botName}". Click New bot in Orca's Bots sidebar, enter Name: "${botName}" and Agent: "${template.harness}", and press Create — SOUL.md, skills, settings, and automations will sync automatically.`
     }
   })
   orca.panels.handle('packs.cancelPendingCaptain', () => {
-    clearAllPendingBotIntents()
-    pendingCaptain = null
+    cancelDisplayedIntent()
     publishSnapshot()
     return buildSnapshot()
   })

@@ -1710,10 +1710,9 @@ test('orca-pack-bot CLI registers pending bot intent and worker applies template
   process.env.HOME = tmpHome
   process.env.USERPROFILE = tmpHome
   try {
-    const packUrl = 'https://example.invalid/demo/pack.git'
+    const packUrl = join(tmpHome, 'demo-pack')
     const packSlug = packSlugFromUrl(packUrl)
-    const packDir = join(tmpHome, '.orca-packs', packSlug)
-    mkdirSync(join(packDir, '.git'), { recursive: true })
+    const packDir = packUrl
     mkdirSync(join(packDir, 'bots', 'captain'), { recursive: true })
     mkdirSync(join(packDir, 'agents', 'cody'), { recursive: true })
     mkdirSync(join(packDir, 'skills', 'github-git'), { recursive: true })
@@ -1742,6 +1741,11 @@ Captain for {{project}} ({{repoPath}}), up to {{maxParallelWorkers}} workers.
     )
     writeFileSync(join(packDir, '.orca-pack.json'), JSON.stringify({ updatePolicy: 'notify', pinnedAgents: [], pinnedBots: [], botProjectLinks: {} }, null, 2))
 
+    mkdirSync(join(packDir, 'bots', 'navigator'), { recursive: true })
+    writeFileSync(
+      join(packDir, 'bots', 'navigator', 'bot.md'),
+      '---\nname: Navigator\nharness: opencode\nmodel: local/demo\nskills:\n  - github-git\n---\nNavigate {{project}}.\n'
+    )
     const cliInfo = ensureBotCli({ home: tmpHome, platform: process.platform })
     const cliBin = join(cliInfo.binDir, 'orca-pack-bot')
     assert.ok(existsSync(cliBin))
@@ -1814,6 +1818,34 @@ Captain for {{project}} ({{repoPath}}), up to {{maxParallelWorkers}} workers.
     const statusParsed = JSON.parse(statusOut) as { ok: boolean; matchingBots: { folder: string }[] }
     assert.equal(statusParsed.ok, true)
     assert.equal(statusParsed.matchingBots[0]?.folder, 'captain-alpha')
+    // A second template for the same repo must not touch its Captain, even on a wrong-agent acceptance.
+    const register = (slug: string, name: string) => execFileSync(
+      process.execPath,
+      [cliBin, 'register', '--bot-name', name, '--template', slug, '--project', 'alpha'],
+      { env: { ...process.env, HOME: tmpHome, ORCA_PACKS_HOME: tmpHome } }
+    )
+    register('captain', 'Other Captain')
+    register('navigator', 'Navigator (alpha)')
+    assert.equal(readPendingBotIntents(tmpHome).length, 2)
+    await worker.request('packs.applyPendingBotIntents', {})
+    await worker.request('packs.cancelPendingCaptain')
+    assert.deepEqual(readPendingBotIntents(tmpHome).map((intent) => intent.templateSlug), ['navigator'])
+    const nav = join(tmpHome, '.orca', 'bots', 'navigator-alpha')
+    mkdirSync(nav, { recursive: true })
+    const accept = (agent: string) => writeFileSync(
+      join(nav, 'bot.json'), JSON.stringify({ id: 'nav-alpha', name: 'Navigator (alpha)', agent })
+    )
+    accept('claude')
+    await worker.request('packs.applyPendingBotIntents', {})
+    assert.equal(existsSync(join(nav, 'SOUL.md')), false)
+    accept('opencode')
+    await worker.request('packs.applyPendingBotIntents', {})
+    assert.equal(readPendingBotIntents(tmpHome).length, 0)
+    assert.equal(readBotIntentResults(tmpHome)[0].templateSlug, 'navigator')
+    assert.ok(readFileSync(join(nav, 'SOUL.md'), 'utf8').includes('Navigate alpha.'))
+    assert.ok(existsSync(join(nav, '.opencode', 'skills', 'github-git', 'SKILL.md')))
+    assert.equal(JSON.parse(readFileSync(join(nav, '.opencode', 'opencode.json'), 'utf8')).model, 'local/demo')
+    assert.equal(readFileSync(join(newBotDir, 'SOUL.md'), 'utf8'), soul)
     await worker.deactivate()
   } finally {
     process.env.HOME = prevEnv.HOME
