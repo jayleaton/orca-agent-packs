@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as main from './main'
 import { extractWorkspacePathFromId, matchAgentByLabel } from './main'
-import { loadPackFromDir, parseAgentMarkdown, parseBotMarkdown, validatePackDir } from './pack-parser'
+import { harnessesCompatible, loadPackFromDir, parseAgentMarkdown, parseBotMarkdown, validatePackDir } from './pack-parser'
 import { packSlugFromUrl, parsePackUrls, syncPackGitRepo } from './pack-sync'
 import { resolveStarterPackDir, scaffoldNewPack, STARTER_PACK_SLUG } from './starter-pack'
 import { buildPackLaunchCommand } from './shell-builder'
@@ -33,6 +33,7 @@ import {
 } from './pack-upstream'
 import { formatWorkerChatTitle, renameWorktreeAgentChats } from './worker-naming'
 import {
+  botForAgent,
   findMatchingInstalledBot,
   listInstalledOrcaBots,
   syncBotAutomations,
@@ -212,6 +213,10 @@ test('matches longest agent slug prefix and checks harness compatibility', () =>
   assert.equal(matchAgentByLabel('spark-local-bench', agents, 'opencode')?.slug, 'spark-local')
   assert.equal(matchAgentByLabel('feat/cody-auth', agents, 'antigravity')?.slug, 'cody')
   assert.equal(matchAgentByLabel('cody-auth', agents, 'claude'), null)
+  assert.equal(matchAgentByLabel('spark-local-bench', agents, 'opencode2')?.slug, 'spark-local')
+  assert.equal(matchAgentByLabel('spark-local-bench', agents, 'claude'), null)
+  assert.equal(harnessesCompatible('opencode', 'opencode2'), true)
+  assert.equal(harnessesCompatible('claude', 'opencode'), false)
   assert.equal(
     extractWorkspacePathFromId('repo-1::/Users/me/orca/workspaces/proj/cody-e2e'),
     '/Users/me/orca/workspaces/proj/cody-e2e'
@@ -816,6 +821,23 @@ test('parses, serializes, saves, and syncs pack bots into Orca bot home folders'
     })
     assert.deepEqual(autoSecond.created, [])
     assert.deepEqual(autoSecond.existing, ['Captain sweep'])
+
+    // A Claude template on an OpenCode 2 bot keeps its automations but never forces Claude's agent or model.
+    const onOpencode: string[][] = []
+    await syncBotAutomations({
+      bot: botForAgent(parsed, 'opencode2'),
+      botName: 'Orca 2',
+      botId: 'bot-2',
+      botAgent: 'opencode2',
+      runOrca: async (cliArgs) => {
+        onOpencode.push(cliArgs)
+        return cliArgs[1] === 'list' ? JSON.stringify({ ok: true, result: { automations: [] } }) : '{}'
+      }
+    })
+    const created = onOpencode.find((cliArgs) => cliArgs[1] === 'create')
+    assert.ok(created)
+    assert.equal(created.includes('--agent'), false)
+    assert.equal(created.includes('--model'), false)
 
     const saved = await saveBotToPack({
       packDir,
@@ -1835,17 +1857,37 @@ Captain for {{project}} ({{repoPath}}), up to {{maxParallelWorkers}} workers.
     const accept = (agent: string) => writeFileSync(
       join(nav, 'bot.json'), JSON.stringify({ id: 'nav-alpha', name: 'Navigator (alpha)', agent })
     )
-    accept('claude')
-    await worker.request('packs.applyPendingBotIntents', {})
-    assert.equal(existsSync(join(nav, 'SOUL.md')), false)
-    accept('opencode')
+    accept('opencode2')
     await worker.request('packs.applyPendingBotIntents', {})
     assert.equal(readPendingBotIntents(tmpHome).length, 0)
     assert.equal(readBotIntentResults(tmpHome)[0].templateSlug, 'navigator')
     assert.ok(readFileSync(join(nav, 'SOUL.md'), 'utf8').includes('Navigate alpha.'))
     assert.ok(existsSync(join(nav, '.opencode', 'skills', 'github-git', 'SKILL.md')))
+    assert.ok(existsSync(join(nav, '.agents', 'skills', 'github-git', 'SKILL.md')))
     assert.equal(JSON.parse(readFileSync(join(nav, '.opencode', 'opencode.json'), 'utf8')).model, 'local/demo')
     assert.equal(readFileSync(join(newBotDir, 'SOUL.md'), 'utf8'), soul)
+
+    // Any agent the owner picks gets the template; a model is written only when it fits that agent or was asked for.
+    const acceptNew = async (slug: string, project: string, agent: string, extra: string[] = []) => {
+      const name = `${slug} (${project})`
+      execFileSync(process.execPath, [cliBin, 'register', '--bot-name', name, '--template', slug, '--project', project, ...extra], {
+        env: { ...process.env, HOME: tmpHome, ORCA_PACKS_HOME: tmpHome }
+      })
+      const dir = join(tmpHome, '.orca', 'bots', `${slug}-${project}`)
+      mkdirSync(dir, { recursive: true })
+      writeFileSync(join(dir, 'bot.json'), JSON.stringify({ id: `${slug}-${project}`, name, agent }))
+      await worker.request('packs.applyPendingBotIntents', {})
+      return dir
+    }
+    const claudeOnOpencode = await acceptNew('captain', 'beta', 'opencode2')
+    assert.ok(readFileSync(join(claudeOnOpencode, 'SOUL.md'), 'utf8').includes('Captain for beta'))
+    assert.ok(existsSync(join(claudeOnOpencode, '.opencode', 'skills', 'github-git', 'SKILL.md')))
+    assert.equal(existsSync(join(claudeOnOpencode, '.opencode', 'opencode.json')), false)
+    assert.equal(existsSync(join(claudeOnOpencode, '.claude', 'settings.local.json')), false)
+    const overridden = await acceptNew('navigator', 'gamma', 'claude', ['--model', 'claude-sonnet-5-5'])
+    assert.ok(existsSync(join(overridden, '.claude', 'skills', 'github-git', 'SKILL.md')))
+    assert.equal(JSON.parse(readFileSync(join(overridden, '.claude', 'settings.local.json'), 'utf8')).model, 'claude-sonnet-5-5')
+    assert.equal(readPendingBotIntents(tmpHome).length, 0)
     await worker.deactivate()
   } finally {
     process.env.HOME = prevEnv.HOME
@@ -3087,6 +3129,18 @@ test('backs up pack bots to paired machines, takes over on a peer, and pauses th
     assert.ok(readFileSync(join(studioBotDir, 'SOUL.md'), 'utf8').includes('STANDBY'))
     assert.equal(studio.service.state().entries[0]?.role, 'paused')
     await assert.rejects(studio.service.takeoverOn(botKey, 'nowhere'), /not a paired machine/)
+
+    // Orca restarts with a new runtime id: studio's own claim stays its own and never pauses it.
+    assert.equal((await studio.service.takeover(botKey)).restored, true)
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    const restarted = makeMachine('studio', 'rt-reboot-9999')
+    restarted.peers = [devBox]
+    await restarted.service.runBackupCycle()
+    assert.equal(readFileSync(join(studioBotDir, 'SOUL.md'), 'utf8').includes('STANDBY'), false)
+    assert.equal(readOwnership(studio.home)[botKey]?.owner.runtimeId, 'rt-reboot-9999')
+    assert.equal(restarted.service.state().entries[0]?.role, 'primary')
+    assert.equal(restarted.logs.some((line) => line.startsWith('Paused')), false)
+    assert.equal(readStoredSnapshot(botKey, devBox.home)?.owner.runtimeId, 'rt-reboot-9999')
 
     // Concurrent takeovers at the same epoch resolve to the same winner on every machine.
     const a = { runtimeId: 'rt-aaaa', name: 'a' }

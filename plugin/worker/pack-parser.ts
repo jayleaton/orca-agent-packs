@@ -261,6 +261,12 @@ export function validatePackDir(packDir: string): PackValidationResult {
   }
 }
 
+/** OpenCode 1 and OpenCode 2 read the same `.opencode/` config and skill folders, so a template for either fits both. */
+export function harnessesCompatible(a: string | undefined, b: string | undefined): boolean {
+  const family = (h: string | undefined) => (h === 'opencode2' ? 'opencode' : h)
+  return family(a) === family(b)
+}
+
 export function slugify(value: string): string {
   return value
     .trim()

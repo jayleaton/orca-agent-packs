@@ -38,6 +38,7 @@ import {
   type FleetWorkspaceSummary
 } from './fleet-collector'
 import {
+  botForAgent,
   botTemplateFingerprint,
   findInstalledPackBot,
   findMatchingInstalledBot,
@@ -52,7 +53,7 @@ import {
   syncPackBotToHome,
   type ReachableOrcaBot
 } from './bot-sync'
-import { slugify, validatePackDir, type LoadedPack, type PackAgent, type PackBot } from './pack-parser'
+import { harnessesCompatible, slugify, validatePackDir, type LoadedPack, type PackAgent, type PackBot } from './pack-parser'
 import {
   detectPackSourceKind,
   expandLocalPackPath,
@@ -169,8 +170,8 @@ export function matchAgentByLabel(
   for (const agent of sorted) {
     const harnessMatches =
       !harness ||
-      agent.harness === harness ||
-      agent.fallbacks.some((fb) => fb.harness === harness)
+      harnessesCompatible(agent.harness, harness) ||
+      agent.fallbacks.some((fb) => harnessesCompatible(fb.harness, harness))
     if (!harnessMatches) continue
 
     for (const seg of segments) {
@@ -899,8 +900,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   async function resyncInstalledPackBots(): Promise<void> {
     const agents = listAgents()
     for (const installed of enrichInstalledBotsWithProjectLinks(listInstalledOrcaBots())) {
-      const bot = installed.syncedBotSlug ? botsBySlug.get(installed.syncedBotSlug) : undefined
-      if (!bot || hasStandbyBanner(installed.folderPath)) continue
+      const template = installed.syncedBotSlug ? botsBySlug.get(installed.syncedBotSlug) : undefined
+      if (!template || hasStandbyBanner(installed.folderPath)) continue
+      const bot = botForAgent(template, installed.agent)
       const packDir = resolvePackDir(bot.packSlug, bot.packUrl)
       if (!existsSync(packDir)) continue
       const project = installed.syncedProject
@@ -2035,7 +2037,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (existingPackBot) {
       markPackBotOnboardingCompleted()
       const syncRes = syncPackBotToHome({
-        bot: template,
+        bot: botForAgent(template, existingPackBot.agent),
         botHomeDir: existingPackBot.folderPath,
         botName: existingPackBot.name,
         packDir: templatePackDir,
@@ -2553,8 +2555,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
     }
 
+    const fitted = botForAgent(bot, target.agent)
     const res = syncPackBotToHome({
-      bot,
+      bot: fitted,
       botHomeDir: target.folderPath,
       botName: target.name,
       packDir,
@@ -2562,7 +2565,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       agents: listAgents()
     })
     const autoRes = await syncBotAutomations({
-      bot,
+      bot: fitted,
       botName: target.name,
       botId: target.id,
       botAgent: target.agent,
@@ -2650,7 +2653,6 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   }
 
-  const warnedIntents = new Set<string>()
   let inFlightIntentSync: Promise<boolean> | null = null
 
   function refreshPendingCaptainFromDisk(): PendingBotIntent[] {
@@ -2663,9 +2665,6 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           removePendingBotIntent(expired.id)
         }
       }
-    }
-    for (const id of warnedIntents) {
-      if (!fresh.some((item) => item.id === id)) warnedIntents.delete(id)
     }
     const current = fresh[0]
     const nextPending = toPendingCaptainSetup(current ? {
@@ -2704,23 +2703,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
     }
     if (!template || !packDir || !existsSync(packDir) || hasStandbyBanner(matched.folderPath)) return false
-    // Orca owns the bot's agent. Writing a model config cannot change the agent chosen on the offer.
-    if (wanted.projectName && matched.agent !== template.harness) {
-      if (!warnedIntents.has(wanted.id)) {
-        warnedIntents.add(wanted.id)
-        const body = `Change the agent for "${matched.name}" from ${matched.agent} to ${template.harness} in Orca to finish setup.`
-        orca.log(body)
-        await orca.host.call('notifications.show', { title: 'Bot setup waiting', body }).catch(() => undefined)
-      }
-      return false
-    }
 
     const botOverride: PackBot = {
-      ...template,
+      ...botForAgent(template, matched.agent || wanted.harness, {
+        ...(wanted.model ? { model: wanted.model } : {}),
+        ...(wanted.effort ? { effort: wanted.effort } : {})
+      }),
       name: wanted.botName,
-      harness: wanted.projectName ? template.harness : wanted.harness || template.harness,
-      ...(wanted.model ?? template.model ? { model: wanted.model ?? template.model } : {}),
-      ...(wanted.effort ?? template.effort ? { effort: wanted.effort ?? template.effort } : {}),
       ...(wanted.maxParallelWorkers ?? template.maxParallelWorkers
         ? { maxParallelWorkers: wanted.maxParallelWorkers ?? template.maxParallelWorkers }
         : {}),

@@ -14,7 +14,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import type { BotAutomationSpec, InstalledOrcaBotSummary } from '../src/protocol'
-import { slugify, type PackAgent, type PackBot } from './pack-parser'
+import { harnessesCompatible, slugify, type PackAgent, type PackBot } from './pack-parser'
 
 const execFileAsync = promisify(execFile)
 
@@ -228,6 +228,19 @@ export interface SyncBotResult {
   writtenPaths: string[]
   automations: BotAutomationSpec[]
   message: string
+}
+
+/**
+ * Fits a template to the agent the bot actually runs in Orca. The template's model and effort carry over
+ * only within the same harness family; an explicit model or effort always wins.
+ */
+export function botForAgent(bot: PackBot, agent: string | undefined, explicit: { model?: string; effort?: string } = {}): PackBot {
+  const harness = agent?.trim() || bot.harness
+  const sameFamily = harnessesCompatible(bot.harness, harness)
+  const model = explicit.model ?? (sameFamily ? bot.model : undefined)
+  const effort = explicit.effort ?? (sameFamily ? bot.effort : undefined)
+  const { model: _model, effort: _effort, ...rest } = bot
+  return { ...rest, harness, ...(model ? { model } : {}), ...(effort ? { effort } : {}) }
 }
 
 /**
@@ -494,7 +507,7 @@ export async function syncBotAutomations(args: {
         '--prompt',
         prompt
       ]
-      if (bot.harness && botAgent && bot.harness !== botAgent) {
+      if (bot.harness && botAgent && !harnessesCompatible(bot.harness, botAgent)) {
         cliArgs.push('--agent', bot.harness)
       }
       if (bot.model) {

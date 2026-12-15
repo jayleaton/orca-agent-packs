@@ -438,6 +438,26 @@ export function parseChatDigest(raw: string, limit = 10): BackupChatDigest[] {
   }
 }
 
+/** Orca issues a new runtime id on every app restart, so a claim recorded under this machine's name stays this machine's. */
+export function isSameHost(a: HostIdentity, b: HostIdentity): boolean {
+  if (a.runtimeId && a.runtimeId === b.runtimeId) return true
+  return Boolean(a.name) && a.name === b.name
+}
+
+/** Rewrites claims this machine recorded under an earlier runtime id to its current one. Returns how many changed. */
+export function adoptOwnRecords(me: HostIdentity, home = homedir()): number {
+  if (!me.runtimeId) return 0
+  const ownership = readOwnership(home)
+  let changed = 0
+  for (const record of Object.values(ownership)) {
+    if (record.owner.runtimeId === me.runtimeId || !isSameHost(record.owner, me)) continue
+    record.owner = { ...me }
+    changed++
+  }
+  if (changed > 0) writeOwnership(ownership, home)
+  return changed
+}
+
 /** Same-epoch claims from two machines (concurrent takeovers) resolve to the larger runtime id everywhere. */
 export function claimBeats(
   a: { epoch: number; owner: HostIdentity },
@@ -456,18 +476,22 @@ export function acceptIncomingSnapshot(
   if (snapshot.schema !== BOT_BACKUP_SCHEMA || !snapshot.botKey) return { stored: false, reason: 'bad-schema' }
   const ownership = readOwnership(home)
   const known = ownership[snapshot.botKey]
-  if (known && known.owner.runtimeId !== snapshot.owner.runtimeId && !claimBeats(snapshot, known)) {
+  if (known && !isSameHost(known.owner, snapshot.owner) && !claimBeats(snapshot, known)) {
     return { stored: false, reason: 'stale-epoch' }
   }
   const existing = readStoredSnapshot(snapshot.botKey, home)
-  if (existing && existing.owner.runtimeId !== snapshot.owner.runtimeId && !claimBeats(snapshot, existing)) {
+  if (existing && !isSameHost(existing.owner, snapshot.owner) && !claimBeats(snapshot, existing)) {
     return { stored: false, reason: 'stale-epoch' }
   }
-  if (existing && existing.epoch === snapshot.epoch && existing.owner.runtimeId === snapshot.owner.runtimeId && existing.takenAt > snapshot.takenAt) {
+  if (existing && existing.epoch === snapshot.epoch && isSameHost(existing.owner, snapshot.owner) && existing.takenAt > snapshot.takenAt) {
     return { stored: false, reason: 'older' }
   }
   writeStoredSnapshot(snapshot, home)
-  if (!known || (known.owner.runtimeId !== snapshot.owner.runtimeId && claimBeats(snapshot, known)) || known.epoch < snapshot.epoch) {
+  if (
+    !known ||
+    known.epoch < snapshot.epoch ||
+    (known.owner.runtimeId !== snapshot.owner.runtimeId && (isSameHost(known.owner, snapshot.owner) || claimBeats(snapshot, known)))
+  ) {
     ownership[snapshot.botKey] = {
       epoch: snapshot.epoch,
       owner: snapshot.owner,
@@ -486,7 +510,7 @@ export function applyOwnershipClaim(
 ): boolean {
   const ownership = readOwnership(home)
   const known = ownership[claim.botKey]
-  if (known && (known.owner.runtimeId === claim.owner.runtimeId ? known.epoch >= claim.epoch : !claimBeats(claim, known))) {
+  if (known && (isSameHost(known.owner, claim.owner) ? known.epoch >= claim.epoch : !claimBeats(claim, known))) {
     return false
   }
   ownership[claim.botKey] = {
