@@ -155,7 +155,7 @@ interface SkillEditorDraft {
   content: string
 }
 
-interface ProjectCaptainDraft {
+interface ProjectBotDraft {
   projectKey: string
   projectName: string
   repoPath: string
@@ -190,7 +190,7 @@ const busyAction = atom<string | null>(null)
 const editorDraft = atom<AgentEditorDraft | null>(null)
 const botEditorDraft = atom<BotEditorDraft | null>(null)
 const skillEditorDraft = atom<SkillEditorDraft | null>(null)
-const captainDraft = atom<ProjectCaptainDraft | null>(null)
+const projectBotDraft = atom<ProjectBotDraft | null>(null)
 const savingEditor = atom(false)
 const notice = atom<{
   tone: 'success' | 'warning' | 'danger' | 'neutral'
@@ -223,7 +223,7 @@ function buildClientAgentRoster(agents: readonly PackAgentSummary[]): string {
     .join('\n')
 }
 
-function interpolateCaptainSoul(
+function interpolateBotSoul(
   template: PackBotSummary,
   projectName: string,
   repoPath: string,
@@ -363,23 +363,40 @@ async function answerGateAction(gate: FleetGateQuestion, answer: string): Promis
   }
 }
 
-function buildCaptainDraftForProject(
+function resolveBotTemplate(data: PacksSnapshot, templateSlug?: string): PackBotSummary | undefined {
+  if (templateSlug) return data.bots.find((b) => b.slug === templateSlug)
+  return data.bots.find((b) => b.slug === 'captain') ?? data.bots[0]
+}
+
+function defaultProjectFor(data: PacksSnapshot): OrcaProjectSummary | undefined {
+  const projects = data.projects ?? []
+  const gitProjects = projects.filter((p) => p.kind === 'git')
+  return (
+    gitProjects.find((p) => p.name === data.activeWorkspace?.projectName) ??
+    gitProjects[0] ??
+    projects[0]
+  )
+}
+
+function buildBotDraftForTemplate(
   data: PacksSnapshot,
-  project?: OrcaProjectSummary
-): ProjectCaptainDraft | null {
-  const template = data.bots.find((b) => b.slug === 'captain') ?? data.bots[0]
-  if (!template) return null
-  const projectName = project?.name ?? data.activeWorkspace?.projectName ?? ''
-  const repoPath = project?.path ?? ''
-  const host = project?.host ?? 'local'
-  const key = project ? `${project.hostId}:${project.id}` : '__custom__'
+  template: PackBotSummary,
+  project?: OrcaProjectSummary,
+  overrides?: { projectKey?: string; projectName?: string; repoPath?: string; host?: string }
+): ProjectBotDraft {
+  const projectName =
+    overrides?.projectName ?? project?.name ?? (data.activeWorkspace?.projectName || '')
+  const cleanProjectName = projectName.trim()
+  const repoPath = overrides?.repoPath ?? project?.path ?? ''
+  const host = overrides?.host ?? project?.host ?? 'local'
+  const key = overrides?.projectKey ?? (project ? `${project.hostId}:${project.id}` : '__custom__')
   return {
     projectKey: key,
     projectName,
     repoPath,
     host,
     templateSlug: template.slug,
-    botName: projectName ? `${template.name} (${projectName})` : template.name,
+    botName: cleanProjectName ? `${template.name} (${cleanProjectName})` : template.name,
     harness: template.harness,
     model: template.model ?? '',
     effort: template.effort ?? '__default__',
@@ -387,57 +404,163 @@ function buildCaptainDraftForProject(
     skills: [...template.skills],
     automations: template.automations.map((a) => ({
       ...a,
-      prompt: a.prompt.replace(/\{\{project\}\}/g, projectName || 'this project')
+      prompt: a.prompt.replace(/\{\{project\}\}/g, cleanProjectName || 'this project')
     })),
-    soul: interpolateCaptainSoul(template, projectName, repoPath, data.agents)
+    soul: interpolateBotSoul(template, cleanProjectName, repoPath, data.agents)
   }
 }
 
-function openNewProjectCaptain(): void {
+function openNewProjectBot(templateSlug?: string): void {
   const data = read(snapshot)
   if (data.bots.length === 0) {
     openCreateBot()
     return
   }
-  const gitProjects = (data.projects ?? []).filter((p) => p.kind === 'git')
-  const defaultProj =
-    gitProjects.find((p) => p.name === data.activeWorkspace?.projectName) ??
-    gitProjects[0] ??
-    (data.projects ?? [])[0]
-  const draft = buildCaptainDraftForProject(data, defaultProj)
-  if (!draft) {
+  const template = resolveBotTemplate(data, templateSlug)
+  if (!template) {
     openCreateBot()
     return
   }
   set(activeTab, 'bots')
   set(botEditorDraft, null)
-  set(captainDraft, draft)
+  set(projectBotDraft, buildBotDraftForTemplate(data, template, defaultProjectFor(data)))
 }
 
-function selectCaptainProject(projectKey: string): void {
+function selectBotTemplate(templateSlug: string): void {
   const data = read(snapshot)
-  const proj = (data.projects ?? []).find((p) => `${p.hostId}:${p.id}` === projectKey)
-  const next = buildCaptainDraftForProject(data, proj)
-  if (next) set(captainDraft, next)
+  const current = read(projectBotDraft)
+  const template = data.bots.find((b) => b.slug === templateSlug)
+  if (!current || !template) return
+  const proj =
+    current.projectKey === '__custom__'
+      ? undefined
+      : (data.projects ?? []).find((p) => `${p.hostId}:${p.id}` === current.projectKey)
+  set(
+    projectBotDraft,
+    buildBotDraftForTemplate(data, template, proj, {
+      projectKey: current.projectKey,
+      projectName: current.projectName,
+      repoPath: proj?.path ?? current.repoPath,
+      host: proj?.host ?? current.host
+    })
+  )
 }
 
-async function prepareProjectCaptainAction(): Promise<void> {
-  const draft = read(captainDraft)
+function selectBotProject(projectKey: string): void {
+  const data = read(snapshot)
+  const current = read(projectBotDraft)
+  if (!current) return
+  const template = resolveBotTemplate(data, current.templateSlug)
+  if (!template) return
+  if (projectKey === '__custom__') {
+    set(
+      projectBotDraft,
+      buildBotDraftForTemplate(data, template, undefined, {
+        projectKey: '__custom__',
+        projectName: '',
+        repoPath: '',
+        host: 'local'
+      })
+    )
+    return
+  }
+  const proj = (data.projects ?? []).find((p) => `${p.hostId}:${p.id}` === projectKey)
+  if (!proj) return
+  set(projectBotDraft, buildBotDraftForTemplate(data, template, proj))
+}
+
+function updateCustomProjectName(value: string): void {
+  const data = read(snapshot)
+  const current = read(projectBotDraft)
+  if (!current) return
+  const template = resolveBotTemplate(data, current.templateSlug)
+  const cleanProjectName = value.trim()
+  set(projectBotDraft, {
+    ...current,
+    projectName: value,
+    botName: cleanProjectName && template ? `${template.name} (${cleanProjectName})` : (template?.name ?? current.botName),
+    ...(template
+      ? {
+          automations: template.automations.map((a) => ({
+            ...a,
+            prompt: a.prompt.replace(/\{\{project\}\}/g, cleanProjectName || 'this project')
+          })),
+          soul: interpolateBotSoul(template, cleanProjectName, current.repoPath, data.agents)
+        }
+      : {})
+  })
+}
+
+function installedBotMatchesTemplateProject(
+  ib: PacksSnapshot['installedBots'][number],
+  template: PackBotSummary,
+  projectName: string
+): boolean {
+  const cleanProject = projectName.trim()
+  if (!cleanProject) return false
+  const projectLower = cleanProject.toLowerCase()
+  const projectSlug = slugifyClient(cleanProject)
+  const expectedName = `${template.name} (${cleanProject})`
+  const expectedNameSlug = slugifyClient(expectedName)
+  const expectedFolder = `${template.slug}-${projectSlug}`
+  const folder = ib.folder.toLowerCase()
+  const templateMatches = ib.syncedBotSlug
+    ? ib.syncedBotSlug === template.slug
+    : slugifyClient(ib.name) === expectedNameSlug ||
+      folder === expectedFolder ||
+      (folder.startsWith(`${template.slug}-`) && folder.endsWith(`-${projectSlug}`))
+  if (!templateMatches) return false
+  const linkedProject = (ib.linkedProject ?? ib.syncedProject)?.trim().toLowerCase()
+  if (linkedProject) return linkedProject === projectLower
+  return (
+    ib.name.trim().toLowerCase() === expectedName.toLowerCase() ||
+    slugifyClient(ib.name) === expectedNameSlug ||
+    folder === expectedFolder
+  )
+}
+
+function findExistingTemplateProjectBot(
+  data: PacksSnapshot,
+  template: PackBotSummary,
+  projectName: string
+): PacksSnapshot['installedBots'][number] | undefined {
+  return data.installedBots.find((ib) =>
+    installedBotMatchesTemplateProject(ib, template, projectName)
+  )
+}
+
+async function prepareProjectBotAction(): Promise<void> {
+  const draft = read(projectBotDraft)
   if (!draft) return
+  const data = read(snapshot)
+  const template = resolveBotTemplate(data, draft.templateSlug)
+  if (!template) {
+    set(notice, { tone: 'danger', title: 'Template not found', text: `Pack bot template "${draft.templateSlug}" is no longer loaded.` })
+    return
+  }
   if (!draft.projectName.trim()) {
-    set(notice, { tone: 'danger', title: 'Select a project', text: 'Choose a project for this Captain.' })
+    set(notice, { tone: 'danger', title: 'Select a project', text: 'Choose a project for this bot.' })
+    return
+  }
+  const existing = findExistingTemplateProjectBot(data, template, draft.projectName)
+  if (existing) {
+    set(notice, {
+      tone: 'warning',
+      title: 'Bot already exists',
+      text: `${existing.name} already covers ${template.name} for ${draft.projectName.trim()}.`
+    })
     return
   }
   set(savingEditor, true)
   set(notice, null)
   try {
     const res = await plugin.request('packs.prepareProjectCaptain', {
-      templateSlug: draft.templateSlug,
-      botName: draft.botName.trim() || `Captain (${draft.projectName.trim()})`,
+      templateSlug: template.slug,
+      botName: draft.botName.trim() || `${template.name} (${draft.projectName.trim()})`,
       projectName: draft.projectName.trim(),
       ...(draft.repoPath.trim() ? { repoPath: draft.repoPath.trim() } : {}),
       host: draft.host,
-      harness: draft.harness,
+      harness: template.harness,
       ...(draft.model.trim() ? { model: draft.model.trim() } : {}),
       ...(draft.effort && draft.effort !== '__default__' ? { effort: draft.effort } : {}),
       maxParallelWorkers: draft.maxParallelWorkers,
@@ -446,16 +569,16 @@ async function prepareProjectCaptainAction(): Promise<void> {
       soul: draft.soul
     })
     set(snapshot, res.snapshot)
-    set(captainDraft, null)
+    set(projectBotDraft, null)
     set(notice, {
-      tone: res.syncedImmediately ? 'success' : 'accent' as 'neutral',
-      title: res.syncedImmediately ? 'Captain synced' : 'Watching for new bot',
+      tone: res.syncedImmediately ? 'success' : 'warning',
+      title: res.syncedImmediately ? `${template.name} synced` : 'Watching for new bot',
       text: res.message
     })
   } catch (error) {
     set(notice, {
       tone: 'danger',
-      title: 'Captain setup failed',
+      title: 'Bot setup failed',
       text: error instanceof Error ? error.message : String(error)
     })
   } finally {
@@ -464,11 +587,18 @@ async function prepareProjectCaptainAction(): Promise<void> {
 }
 
 async function cancelPendingCaptainAction(): Promise<void> {
+  set(busyAction, 'cancel-pending')
   try {
     const next = await plugin.request('packs.cancelPendingCaptain')
     set(snapshot, next)
-  } catch {
-    // Ignore.
+  } catch (error) {
+    set(notice, {
+      tone: 'danger',
+      title: 'Cancel failed',
+      text: error instanceof Error ? error.message : String(error)
+    })
+  } finally {
+    set(busyAction, null)
   }
 }
 
@@ -961,14 +1091,16 @@ function BotBackupsCard({ backups, busy }: { backups: BotBackupsState; busy: str
       </Callout>
     )
   }
+  const backupCount = backups.entries.length
   return (
-    <Card
-      title="Bot backups & takeover"
+    <Collapsible
+      title={`Bot backups & takeover (${backupCount})`}
       description={
         backups.lastCycleAt
           ? `This machine: ${backups.hostName} · last backup ${formatSyncTime(backups.lastCycleAt)}`
           : `This machine: ${backups.hostName}`
       }
+      defaultOpen={false}
     >
       <Stack gap="sm">
         {backups.peers.length > 0 ? (
@@ -985,7 +1117,7 @@ function BotBackupsCard({ backups, busy }: { backups: BotBackupsState; busy: str
             ))}
           </Row>
         ) : null}
-        {backups.entries.length === 0 ? (
+        {backupCount === 0 ? (
           <Text size="xs" muted>
             No backups yet. Bots made from packs are backed up on the next sync.
           </Text>
@@ -1023,7 +1155,7 @@ function BotBackupsCard({ backups, busy }: { backups: BotBackupsState; busy: str
           </Button>
         </Row>
       </Stack>
-    </Card>
+    </Collapsible>
   )
 }
 
@@ -1418,28 +1550,6 @@ async function resetBotOverride(packSlug: string, slug: string): Promise<void> {
     })
   } finally {
     set(savingEditor, false)
-  }
-}
-
-async function createProjectBot(bot: PackBotSummary): Promise<void> {
-  set(busyAction, `bot-create:${bot.slug}`)
-  set(notice, null)
-  try {
-    const res = await plugin.request('packs.createProjectBot', { slug: bot.slug })
-    set(snapshot, res.snapshot)
-    set(notice, {
-      tone: res.synced ? 'success' : 'warning',
-      title: res.synced ? `Synced ${res.suggestedName}` : `Create "${res.suggestedName}" in Bots`,
-      text: res.message
-    })
-  } catch (error) {
-    set(notice, {
-      tone: 'danger',
-      title: 'Create bot failed',
-      text: error instanceof Error ? error.message : String(error)
-    })
-  } finally {
-    set(busyAction, null)
   }
 }
 
@@ -1935,7 +2045,6 @@ function BotCard({
   projectName?: string
   hasUpstream: boolean
 }) {
-  const isCreating = busy === `bot-create:${bot.slug}`
   const isSyncing = busy === `bot-sync:${bot.slug}`
   const isPinning = busy === `pin:bot:${bot.slug}`
   const metaItems = [
@@ -1972,13 +2081,9 @@ function BotCard({
             variant="solid"
             icon="bot"
             disabled={Boolean(busy)}
-            onPress={() => void createProjectBot(bot)}
+            onPress={() => openNewProjectBot(bot.slug)}
           >
-            {isCreating
-              ? 'Preparing…'
-              : projectName
-                ? `Create bot for ${projectName}`
-                : 'Create bot for this project'}
+            {projectName ? `Create ${bot.name} for ${projectName}` : `Create ${bot.name} for this project`}
           </Button>
           <Button
             variant="outline"
@@ -2361,7 +2466,7 @@ function FleetTab({
       {bots.length === 0 ? (
         <EmptyState
           title="No bots active"
-          description="Set up a Captain bot in the Bots tab or start pack workers to see live fleet activity across hosts."
+          description="Set up a bot in the Bots tab or start pack workers to see live fleet activity across hosts."
           icon="activity"
         />
       ) : (
@@ -2469,12 +2574,12 @@ function FleetTab({
   )
 }
 
-function ProjectCaptainWizard({
+function ProjectBotWizard({
   draft,
   data,
   saving
 }: {
-  draft: ProjectCaptainDraft
+  draft: ProjectBotDraft
   data: PacksSnapshot
   saving: boolean
 }) {
@@ -2485,28 +2590,37 @@ function ProjectCaptainWizard({
     })),
     { value: '__custom__', label: 'Custom project name…' }
   ]
-  const existingForProject = data.installedBots.find(
-    (ib) =>
-      draft.projectName &&
-      ((ib.linkedProject ?? ib.syncedProject)?.toLowerCase() === draft.projectName.toLowerCase() ||
-        ib.folder.toLowerCase().includes(slugifyClient(draft.projectName)))
-  )
-  const templateBot = data.bots.find((b) => b.slug === draft.templateSlug) ?? data.bots[0]
+  const templateOptions = data.bots.map((b) => ({
+    value: b.slug,
+    label: `${b.name} (${b.harness}${b.model ? ` · ${b.model}` : ''})`
+  }))
+  const templateBot = resolveBotTemplate(data, draft.templateSlug)
+  const existingForProject = templateBot
+    ? findExistingTemplateProjectBot(data, templateBot, draft.projectName)
+    : undefined
   const pack = data.packs.find((p) => p.slug === templateBot?.packSlug) ?? data.packs[0]
   const availableSkills = Array.from(new Set([...(pack?.skills ?? []), ...draft.skills])).sort()
+  const templateName = templateBot?.name ?? 'bot'
 
   return (
     <Card
-      title="New Captain for a project"
-      description="Prefilled from your pack's Captain template. One Captain per project."
+      title="New bot for a project"
+      description="Choose a template and project to preview the bot’s settings."
     >
       <Stack gap="sm">
+        <Select
+          label="Template"
+          value={templateBot?.slug ?? draft.templateSlug}
+          disabled={saving || templateOptions.length === 0}
+          options={templateOptions}
+          onChange={(val) => selectBotTemplate(val)}
+        />
         <Select
           label="Project"
           value={draft.projectKey}
           disabled={saving}
           options={projectOptions}
-          onChange={(val) => selectCaptainProject(val)}
+          onChange={(val) => selectBotProject(val)}
         />
 
         {draft.projectKey === '__custom__' ? (
@@ -2515,29 +2629,20 @@ function ProjectCaptainWizard({
             placeholder="my-project"
             value={draft.projectName}
             disabled={saving}
-            onChange={(val) =>
-              set(captainDraft, {
-                ...draft,
-                projectName: val,
-                botName: val.trim() ? `Captain (${val.trim()})` : 'Captain',
-                soul: templateBot
-                  ? interpolateCaptainSoul(templateBot, val, draft.repoPath, data.agents)
-                  : draft.soul
-              })
-            }
+            onChange={(val) => updateCustomProjectName(val)}
           />
         ) : null}
 
         {existingForProject ? (
           <Callout
             tone="warning"
-            title={`This project already has a Captain: ${existingForProject.name}`}
+            title={`This project already has a ${templateName}: ${existingForProject.name}`}
             icon="bot"
           >
             <Stack gap="xs">
               <Text size="xs">
-                One Captain per project. Open or re-sync {existingForProject.name} instead of
-                creating a second bot.
+                One {templateName} per project. Open or re-sync {existingForProject.name}, or
+                choose another template above.
               </Text>
               <Row gap="xs" wrap>
                 {templateBot ? (
@@ -2547,11 +2652,11 @@ function ProjectCaptainWizard({
                     icon="refresh"
                     disabled={saving}
                     onPress={() => {
-                      set(captainDraft, null)
+                      set(projectBotDraft, null)
                       void syncBotFromPack(templateBot, existingForProject.folder)
                     }}
                   >
-                    Sync existing Captain ({existingForProject.name})
+                    Sync existing {templateName} ({existingForProject.name})
                   </Button>
                 ) : null}
                 <Button
@@ -2565,15 +2670,7 @@ function ProjectCaptainWizard({
                     })
                   }
                 >
-                  Open existing Captain
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  icon="close"
-                  onPress={() => set(captainDraft, null)}
-                >
-                  Cancel
+                  Open existing {templateName}
                 </Button>
               </Row>
             </Stack>
@@ -2584,12 +2681,12 @@ function ProjectCaptainWizard({
               label="Bot name"
               value={draft.botName}
               disabled={saving}
-              onChange={(val) => set(captainDraft, { ...draft, botName: val })}
+              onChange={(val) => set(projectBotDraft, { ...draft, botName: val })}
             />
             <KeyValue
-              label="Prefilled from Captain template"
+              label={`Prefilled from ${templateName} template`}
               items={[
-                { label: 'Project / Host', value: `${draft.projectName || '—'} (${draft.host})`, code: true },
+                { label: 'Project / Host', value: `${draft.projectName.trim() || '—'} (${draft.host})`, code: true },
                 ...(draft.repoPath ? [{ label: 'Repo path', value: draft.repoPath, code: true }] : []),
                 {
                   label: 'Harness / Model / Effort',
@@ -2614,7 +2711,7 @@ function ProjectCaptainWizard({
                   rows={8}
                   value={draft.soul}
                   disabled={saving}
-                  onChange={(val) => set(captainDraft, { ...draft, soul: val })}
+                  onChange={(val) => set(projectBotDraft, { ...draft, soul: val })}
                 />
                 <Field label={`Skills (${draft.skills.length}/${availableSkills.length})`}>
                   <Stack gap="xs">
@@ -2628,7 +2725,7 @@ function ProjectCaptainWizard({
                           const next = checked
                             ? [...new Set([...draft.skills, skill])]
                             : draft.skills.filter((s) => s !== skill)
-                          set(captainDraft, { ...draft, skills: next })
+                          set(projectBotDraft, { ...draft, skills: next })
                         }}
                       />
                     ))}
@@ -2636,26 +2733,26 @@ function ProjectCaptainWizard({
                 </Field>
               </Stack>
             </Collapsible>
-            <Row gap="xs" wrap>
-              <Button
-                variant="solid"
-                icon="bot"
-                disabled={saving}
-                onPress={() => void prepareProjectCaptainAction()}
-              >
-                {saving ? 'Preparing…' : 'Confirm & watch for new bot'}
-              </Button>
-              <Button
-                variant="ghost"
-                icon="close"
-                disabled={saving}
-                onPress={() => set(captainDraft, null)}
-              >
-                Cancel
-              </Button>
-            </Row>
           </Stack>
         )}
+        <Row gap="xs" wrap>
+          <Button
+            variant="solid"
+            icon="bot"
+            disabled={saving || Boolean(existingForProject) || !templateBot}
+            onPress={() => void prepareProjectBotAction()}
+          >
+            {saving ? 'Preparing…' : 'Confirm & watch for new bot'}
+          </Button>
+          <Button
+            variant="ghost"
+            icon="close"
+            disabled={saving}
+            onPress={() => set(projectBotDraft, null)}
+          >
+            Cancel
+          </Button>
+        </Row>
       </Stack>
     </Card>
   )
@@ -2727,7 +2824,7 @@ function PackBotOnboardingCard({
   return (
     <Card
       title="Do you want to set up Pack Bot?"
-      description='Pack Bot sets up and verifies per-project Captain bots when you ask (e.g. "Captain for my-repo").'
+      description='Pack Bot sets up and verifies per-project pack bot templates when you ask (e.g. "Captain for my-repo").'
     >
       <Stack gap="sm">
         {ob.pending ? (
@@ -2841,7 +2938,7 @@ export default function Panel() {
   const currentBusy = read(busyAction)
   const draft = read(editorDraft)
   const bDraft = read(botEditorDraft)
-  const cDraft = read(captainDraft)
+  const projectDraft = read(projectBotDraft)
   const sDraft = read(skillEditorDraft)
   const pDraft = read(newPackDraft)
   const isSaving = read(savingEditor)
@@ -2870,9 +2967,9 @@ export default function Panel() {
               size="sm"
               icon="add"
               disabled={data.packs.length === 0 || isSaving}
-              onPress={() => (tab === 'bots' ? openNewProjectCaptain() : openCreateAgent())}
+              onPress={() => (tab === 'bots' ? openNewProjectBot() : openCreateAgent())}
             >
-              {tab === 'bots' ? 'New Captain' : 'New'}
+              {tab === 'bots' ? 'New bot' : 'New'}
             </Button>
           ) : null}
           <IconButton
@@ -3062,39 +3159,46 @@ export default function Panel() {
                       <Badge tone="success">Pack Bot installed</Badge>
                       <Badge tone="accent">{data.packBotOnboarding.installedBot.agent}</Badge>
                     </Row>
-                    <Row gap="xs" wrap>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        icon="open-external"
-                        disabled={Boolean(currentBusy)}
-                        onPress={() =>
-                          void openWorkerThreadAction({
-                            workspaceId: `folder:${data.packBotOnboarding.installedBot!.folderPath}`,
-                            botName: data.packBotOnboarding.installedBot!.name
-                          })
-                        }
-                      >
-                        Open Pack Bot
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        icon="refresh"
-                        disabled={Boolean(currentBusy)}
-                        onPress={() => void startPackBotSetupAction()}
-                      >
-                        Re-sync Pack Bot
-                      </Button>
-                    </Row>
+                    <Text size="sm">
+                      Ask {data.packBotOnboarding.installedBot.name} in Bots → Chat: “Set up{' '}
+                      {data.bots.find((bot) => bot.slug === 'captain')?.name ?? data.bots[0]?.name ?? 'a bot'} for{' '}
+                      {data.activeWorkspace?.projectName || 'my-repo'}”.
+                    </Text>
+                    {!data.packBotOnboarding.installedBot.linkedHost ? (
+                      <Row gap="xs" wrap>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          icon="open-external"
+                          disabled={Boolean(currentBusy)}
+                          onPress={() =>
+                            void openWorkerThreadAction({
+                              workspaceId: `folder:${data.packBotOnboarding.installedBot!.folderPath}`,
+                              botName: data.packBotOnboarding.installedBot!.name
+                            })
+                          }
+                        >
+                          Open Pack Bot
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          icon="refresh"
+                          disabled={Boolean(currentBusy)}
+                          onPress={() => void startPackBotSetupAction()}
+                        >
+                          Re-sync Pack Bot
+                        </Button>
+                      </Row>
+                    ) : null}
                   </Stack>
                 </Card>
               ) : data.packBotOnboarding.dismissed ? (
                 <Callout tone="neutral" title="Pack Bot not set up yet" icon="bot">
                   <Stack gap="xs">
                     <Text size="xs">
-                      Set up Pack Bot anytime to commission and verify per-project Captain bots from
-                      chat.
+                      Set up Pack Bot anytime to commission and verify per-project pack bot templates
+                      from chat.
                     </Text>
                     <Row gap="xs">
                       <Button
@@ -3123,14 +3227,21 @@ export default function Panel() {
                     <Text size="xs">
                       In Orca&apos;s left Bots sidebar, click New bot → Name:{' '}
                       <Code>{data.pendingCaptain.botName}</Code>, Agent:{' '}
-                      <Code>{data.pendingCaptain.harness}</Code> → Create. SOUL.md, skills,
-                      settings, and automations will sync automatically with no second click.
+                      <Code>{data.pendingCaptain.harness}</Code> → Create. Pick that exact Agent so
+                      the{' '}
+                      <Code>
+                        {data.bots.find((b) => b.slug === data.pendingCaptain!.templateSlug)?.name ??
+                          data.pendingCaptain.templateSlug}
+                      </Code>{' '}
+                      template&apos;s SOUL.md, skills, settings, and automations sync automatically
+                      with no second click.
                     </Text>
                     <Row gap="xs">
                       <Button
                         variant="ghost"
                         size="sm"
                         icon="close"
+                        disabled={Boolean(currentBusy)}
                         onPress={() => void cancelPendingCaptainAction()}
                       >
                         Cancel watch
@@ -3140,8 +3251,8 @@ export default function Panel() {
                 </Callout>
               ) : null}
 
-              {cDraft ? (
-                <ProjectCaptainWizard draft={cDraft} data={data} saving={isSaving} />
+              {projectDraft ? (
+                <ProjectBotWizard draft={projectDraft} data={data} saving={isSaving} />
               ) : bDraft ? (
                 <BotEditor draft={bDraft} data={data} saving={isSaving} />
               ) : (
@@ -3152,9 +3263,9 @@ export default function Panel() {
                       size="sm"
                       icon="bot"
                       disabled={data.packs.length === 0 || isSaving}
-                      onPress={() => openNewProjectCaptain()}
+                      onPress={() => openNewProjectBot()}
                     >
-                      New Captain for a project
+                      New bot for a project
                     </Button>
                     <Button
                       variant="ghost"
@@ -3195,7 +3306,7 @@ export default function Panel() {
                   >
                     {data.installedBots.length === 0 ? (
                       <Text muted size="xs">
-                        No bots created in Orca yet. Click New Captain for a project above.
+                        No bots created in Orca yet. Click New bot for a project above.
                       </Text>
                     ) : (
                       <Stack gap="xs">
