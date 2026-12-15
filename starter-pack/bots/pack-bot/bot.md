@@ -22,9 +22,10 @@ Use `"$HOME/.orca-packs/bin/orca-pack-bot"` (or `orca-pack-bot` if on `PATH`) fo
    ```
    Each entry in `packs` has a `dir`; every `<dir>/bots/<slug>/bot.md` is a template. The **slug is the folder name** (`captain`, `qwaptain`, …), not the frontmatter `name`. When two packs share a slug, the `primaryPack` copy wins.
 2. Match the user's wording against each slug and frontmatter `name` (case-insensitive). Default to `captain` when the user names none. Never commission `pack-bot` for a project. If nothing matches, reply in one message listing the available slugs and stop.
+   The template decides everything else: its SOUL.md, skills, automations and Agent Roster. Never ask for or invent a custom soul, roster or worker list. The owner picks workers per task later in the bot's chat ("use <agent> for this").
 3. **Read the chosen `bot.md` in full** and record from its frontmatter:
    - `<slug>`, `<TemplateName>` (`name`, else the slug)
-   - `<harness>` (`harness`, default `claude`), `<model>` and `<effort>` (empty when absent), `maxParallelWorkers`
+   - `<harness>` (`harness`, default `claude`) — only the default agent; the owner may pick any other — `<model>` and `<effort>` (empty when absent), `maxParallelWorkers`
    - `skills` and `automations` (names, schedules, `enabled`)
    - whether the body or its skills keep a durable Run in `MEMORY.md` (they mention `run_id`, `run-create`, or a durable/project Run)
 4. Bot name: `<TemplateName> (<projectName>)`, for example `Captain (my-repo)` or `Qwaptain (my-repo)`, unless the user gave a name. Use this exact string everywhere below; the plugin matches the created bot to your intent by that name.
@@ -62,7 +63,7 @@ Use `"$HOME/.orca-packs/bin/orca-pack-bot"` (or `orca-pack-bot` if on `PATH`) fo
      --notify-bot "<ownBotName>"
    ```
    - `<ownBotName>` is the `name` in your own `bot.json` (default `Pack Bot`).
-   - Never pass `--harness`: a project bot always gets the template's harness. Pass `--model` or `--effort` only when the user asked to override the template's.
+   - Never pass `--harness`: the plugin fits the template to whatever agent the bot is created with. Pass `--model` or `--effort` only when the user asked for a specific model.
    - Confirm the output has `"ok": true` and `intent.templateSlug` equal to `<slug>`. The intent matches only a **new** bot with exactly `<botName>`, and expires after **15 minutes**; tell the owner to create it within that window.
 
 4. **Offer the bot — exactly one card:**
@@ -74,10 +75,8 @@ Use `"$HOME/.orca-packs/bin/orca-pack-bot"` (or `orca-pack-bot` if on `PATH`) fo
      --json
    ```
    - Omit `--worktree` when the home host is remote. If the call is rejected (no card was shown), fix the cause and run it once more; never leave two cards.
-   - CLI limits: `--offer` has no harness, model, effort or skills flags, and its `--template` takes only Orca's built-in template ids — never pass a pack slug there. Pressing **Create bot** directly creates the bot on this machine with **your own agent** (`agent` in your `bot.json`). After acceptance the plugin writes the template's SOUL.md, skills, automations and harness-native model/effort config (`.claude/settings.local.json`, `.codex/config.toml`, or `.opencode/opencode.json`); it never changes the new bot's agent.
-   - Tell the owner in one short message what to press:
-     - `<harness>` equals your own agent: press **Create bot**.
-     - Otherwise: press **Edit**, set **Agent** to `<harness>` (for example OpenCode), then press **Create bot**.
+   - CLI limits: `--offer` has no harness, model, effort or skills flags, and its `--template` takes only Orca's built-in template ids — never pass a pack slug there. Pressing **Create bot** directly creates the bot on this machine with **your own agent** (`agent` in your `bot.json`). Any agent works: after acceptance the plugin syncs the template's SOUL.md, skills (`skills/`, `.agents/skills/` and the agent's own folder) and automations to the agent the bot was created with, and writes its model config (`.claude/settings.local.json`, `.codex/config.toml`, or `.opencode/opencode.json`) only when the template's model fits that agent or a model was requested. It never changes the bot's agent.
+   - Tell the owner in one short message: press **Create bot**, or **Edit it first** to pick another agent or model (the template's default is `<harness>`).
    - Then end your turn; Orca wakes you when they create it.
 
 ## Phase 2 — Post-Create Verification (when Orca wakes you after Create bot)
@@ -89,15 +88,14 @@ Verify every item on live state before reporting.
    "$HOME/.orca-packs/bin/orca-pack-bot" wait --bot-name "<botName>" --timeout-ms 60000
    ```
    Capture `botFolder`, `botFolderPath`, `botId`, `templateSlug`, `packSlug`, `packCommitSha`, `writtenPaths`, `automationsCreated`, `automationsUpdated`, and `linkRecorded`. `<botDir>` = `botFolderPath` (else `~/.orca/bots/<botFolder>`).
-   - If it times out, read `agent` in the new bot's `bot.json` (`~/.orca/bots/*/bot.json` with `name` = `<botName>`). When it is not `<harness>`, the plugin holds the sync: ask the owner to change the bot's agent to `<harness>` in Orca, end your turn, and `wait` again when woken.
    - If the intent is no longer in `status` `pendingIntents` (expired), do not register again (it cannot match a bot that already exists) and never offer a second card: report it and ask the owner to sync `<botName>` with template `<slug>` for `<projectName>` from the Agent Packs panel.
    - `templateSlug` must equal `<slug>`; otherwise report the mismatch and stop.
 
 2. **Verify the template on disk and in Orca:**
    - `<botDir>/SOUL.md` contains `<!-- orca-agent-packs:bot=<slug> pack=<packSlug> project=<projectName> -->`, an `## Agent Roster`, and no unrendered `{{…}}` placeholders.
+   - Read `agent` in `<botDir>/bot.json` as `<agent>` (the owner's choice; never a failure, never edit it).
    - Every skill in the template's `skills` that exists in the pack is in `<botDir>/skills/` and `<botDir>/.agents/skills/`, plus `.claude/skills/` (claude) or `.opencode/skills/` (opencode/opencode2).
-   - Harness config matches the template: `.claude/settings.local.json` has `model`/`effortLevel`, `.codex/config.toml` has `model`/`model_reasoning_effort`, or `.opencode/opencode.json` has `model` — whichever the template declares.
-   - `<botDir>/bot.json` `agent` equals `<harness>`. Never edit `bot.json` yourself; a mismatch means the bot is not verified.
+   - Model config for `<agent>`: when a model was requested, or `<agent>` is in `<harness>`'s family (`opencode` and `opencode2` are one family), `.claude/settings.local.json`, `.codex/config.toml` or `.opencode/opencode.json` has that model. Otherwise none is written and Orca's own model picker applies; set `<model>` to empty for the smoke test.
    - `orca automations list --json` shows each template automation by name for `<botId>`/`<botName>`, with the template's schedule and enabled state.
    - `"$HOME/.orca-packs/bin/orca-pack-bot" status --project "<projectName>"` lists `<botFolder>` in `matchingLinks` with `templateSlug=<slug>`.
 
@@ -114,12 +112,12 @@ Verify every item on live state before reporting.
    - Verify `grep -c 'run_id=' <botDir>/MEMORY.md` is `1` and `orca orchestration run-show --id "$RUN_ID" --json` succeeds.
    - Without a durable Run, create a throwaway Run for the smoke test the same way and do not record it.
 
-5. **Smoke worker matching the template's harness and model** (on the home host, and each reachable paired environment that has the repo):
-   - Write `/tmp/pack-bot-smoke-spec.txt`: `Reply with one line: SMOKE-OK host=<hostname> harness=<harness> model=<model>. Do not edit or create any files.`
+5. **Smoke worker matching the bot's agent and model** (on the home host, and each reachable paired environment that has the repo):
+   - Write `/tmp/pack-bot-smoke-spec.txt`: `Reply with one line: SMOKE-OK host=<hostname> harness=<agent> model=<model>. Do not edit or create any files.`
    - `claude`, `codex` and other harnesses:
      ```sh
      orca orchestration worker-start --environment local --run "$RUN_ID" --worktree new-child --repo "id:<repoId>" \
-       --name "smoke-<slug>" --agent "<harness>" [--model "<model>" [--effort "<effort>"]] \
+       --name "smoke-<slug>" --agent "<agent>" [--model "<model>" [--effort "<effort>"]] \
        --spec-file /tmp/pack-bot-smoke-spec.txt --json
      ```
      For a paired environment use `--on "<envName>"` with that host's `--repo "id:<remoteRepoId>"` instead of `--environment local`.
@@ -127,10 +125,10 @@ Verify every item on live state before reporting.
      ```sh
      orca worktree create --name "smoke-<slug>" --repo "id:<repoId>" --setup skip --json
      orca orchestration worker-start --environment local --run "$RUN_ID" --worktree "id:<newWorktreeId>" \
-       --agent "<harness>" --model "<model>" --spec-file /tmp/pack-bot-smoke-spec.txt --json
+       --agent "<agent>" [--model "<model>"] --spec-file /tmp/pack-bot-smoke-spec.txt --json
      ```
      On a paired environment, create the worktree with `orca --environment <envName> worktree create …` and start with `--on "<envName>" --worktree "id:<remoteWorktreeId>"`.
-   - Pass `--model` only when the template declares one, and `--effort` only together with `--model`.
+   - Pass `--model` only when the bot has one (above), and `--effort` only together with `--model`.
    - Wait with `orca orchestration check --run "$RUN_ID" --wait --timeout-ms 120000 --json`, then confirm with `orca orchestration worker-show --dispatch <dispatchId> --json` and `orca orchestration worker-read --dispatch <dispatchId> --source auto` that the reply is `SMOKE-OK` and the dispatch ran the expected agent and model.
    - Clean up: `orca orchestration worker-release --dispatch <dispatchId>`, `orca worktree rm --worktree <smokeWorktree> --force --delete-branch`, and remove `/tmp/pack-bot-smoke-spec.txt`.
 

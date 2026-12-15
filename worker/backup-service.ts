@@ -9,6 +9,7 @@ import type {
   InstalledOrcaBotSummary
 } from '../src/protocol'
 import {
+  adoptOwnRecords,
   applyOwnershipClaim,
   botBackupsRoot,
   botKeyForInstalledBot,
@@ -19,6 +20,7 @@ import {
   handleRelayMessage,
   hasStandbyBanner,
   isPackManagedBot,
+  isSameHost,
   listStoredSnapshots,
   parseBotAutomations,
   parseBotTools,
@@ -104,12 +106,13 @@ export function createBackupService(deps: BackupServiceDeps) {
     const runtimeId = (status?.json?.result as { runtime?: { runtimeId?: string } } | undefined)?.runtime?.runtimeId
     const machineName = (host?.json?.result as { machineName?: string } | undefined)?.machineName
     me = { runtimeId: runtimeId ?? '', name: machineName?.trim() || hostname() }
+    adoptOwnRecords(me, home)
     return me
   }
 
   function ownsAnyLocalBot(): boolean {
     const ownership = readOwnership(home)
-    return Object.values(ownership).some((r) => me.runtimeId && r.owner.runtimeId === me.runtimeId)
+    return Object.values(ownership).some((r) => me.runtimeId && isSameHost(r.owner, me))
   }
 
   async function disableBotAutomations(bot: InstalledOrcaBotSummary): Promise<string[]> {
@@ -171,11 +174,11 @@ export function createBackupService(deps: BackupServiceDeps) {
       }
       if (!lineage) writeBotLineage(bot.folderPath, { botKey, epoch: record.epoch })
       const localEpoch = lineage?.epoch ?? record.epoch
-      if (record.owner.runtimeId !== me.runtimeId && record.epoch >= localEpoch) {
+      if (!isSameHost(record.owner, me) && record.epoch >= localEpoch) {
         await pauseSupersededBot(bot, botKey)
         continue
       }
-      if (!opts.snapshot || record.owner.runtimeId !== me.runtimeId || hasStandbyBanner(bot.folderPath)) continue
+      if (!opts.snapshot || !isSameHost(record.owner, me) || hasStandbyBanner(bot.folderPath)) continue
       if (automationsRaw === null) {
         automationsRaw = (await runJson(['automations', 'list', '--json'], 8000).catch(() => null))?.raw ?? ''
       }
@@ -314,7 +317,7 @@ export function createBackupService(deps: BackupServiceDeps) {
     const snapshot = botKey ? readStoredSnapshot(botKey, home) : null
     if (!botKey || !snapshot) throw new Error(`No backup found for "${key}".`)
     const previous = readOwnership(home)[botKey]?.owner ?? snapshot.owner
-    if (previous.runtimeId === me.runtimeId && me.runtimeId) {
+    if (me.runtimeId && isSameHost(previous, me)) {
       const local = deps.listInstalledBots().find((b) => botKeyForInstalledBot(b) === botKey)
       if (local && !hasStandbyBanner(local.folderPath)) {
         return { restored: false, needsUiCreation: false, botName: snapshot.botName, message: `"${snapshot.botName}" already runs on this machine.` }
@@ -439,7 +442,7 @@ export function createBackupService(deps: BackupServiceDeps) {
     if (!botKey || !snapshot) return false
     await resolveIdentity()
     const record = readOwnership(home)[botKey]
-    if (!record || record.owner.runtimeId !== me.runtimeId) claimOwnership(botKey, me, snapshot.botName, home)
+    if (!record || !isSameHost(record.owner, me)) claimOwnership(botKey, me, snapshot.botName, home)
     await restoreInto(bot, snapshot, snapshot.owner.name)
     if (pendingTakeover?.botKey === botKey) pendingTakeover = null
     void runBackupCycle()
@@ -525,7 +528,7 @@ export function createBackupService(deps: BackupServiceDeps) {
     const entries: BotBackupEntry[] = listStoredSnapshots(home).map((snap) => {
       const record = ownership[snap.botKey]
       const owner = record?.owner ?? snap.owner
-      const ownerIsHere = Boolean(me.runtimeId) && owner.runtimeId === me.runtimeId
+      const ownerIsHere = Boolean(me.runtimeId) && isSameHost(owner, me)
       const local = localByKey.get(snap.botKey)
       const role: BotBackupEntry['role'] =
         local && ownerIsHere && !hasStandbyBanner(local.folderPath) ? 'primary' : local ? 'paused' : 'standby'
