@@ -24,9 +24,9 @@ orca plugin install ./plugin
   - **Bots:** `pack-bot` (**Pack Bot**) and `captain` (**Captain**)
   - **Agents:** `cody` (coding + research + computer/browser use), `doug` (complex/ambiguous engineering), and `danny` (rapid iteration on a clear plan), using portable harness defaults with fallbacks — no private models or hosts
   - **Skills:** the full skill set those agents use, adapted for Orca: `principle-prove-it-works`, `diagnose`, `improve-codebase-architecture`, `davit`, `github-git`, `native-first-tools`, `playwright-cli`, `new-pattern-project`, `typesafe-ai`, `expert-rnd`, `recipe-levers`, `agentic-harness-design`, and `orca-agents`
-- **Pack Bot onboarding ("Do you want to set up Pack Bot?"):**
-  - When Pack Bot is not installed yet (and the prompt has not been dismissed), the top of the **Agent Packs** panel displays **"Do you want to set up Pack Bot?"** with **Set up Pack Bot** and **Not now**.
-  - Clicking **Not now** hides the prompt and leaves a **Set up Pack Bot** action in the **Bots** tab so you can return later. Once Pack Bot exists, the prompt never appears again and the **Bots** tab shows a **Pack Bot installed** card.
+- **Pack Bot onboarding ("Set up Pack Bot?"):**
+  - When Pack Bot is not installed yet (and the prompt has not been dismissed), the top of the **Agent Packs** panel displays **"Set up Pack Bot?"** with **Set up Pack Bot** and **Not now**.
+  - Clicking **Not now** hides the prompt and leaves a **Set up Pack Bot** action in the **Bots** tab so you can return later. Once Pack Bot exists, the prompt never appears again and the **Bots** tab shows a compact **Pack Bot ready** row with Open and Re-sync.
 - **Shortest real bot creation path on Orca 1.4.281:**
   - Plugins cannot call `bots.create` directly (it is owner-only), `commands.run` exposes no `bots.new` action, `orca://` only supports `orca://pair`, and `orca bot create --offer` / `orca bot import` only work from inside an existing bot chat (so they cannot bootstrap the first bot when 0 bots exist).
   - Therefore, clicking **Set up Pack Bot** arms an instant pending bot intent (`acceptAnyNewBot: true`, `greetOnSync: true`) and watches `~/.orca/bots`. The user performs **one confirmation** in Orca's **Bots → New bot** dialog. Immediately on creation, the plugin applies `bots/pack-bot/bot.md` (`SOUL.md`, skills, harness settings) and wakes Pack Bot via `orca orchestration send --from plugin:local.agent-packs --to bot:<id>` so Pack Bot greets the user ready to commission Captains.
@@ -142,11 +142,11 @@ When adding a Git URL or local folder in the **Packs** tab, the plugin validates
 Packs are evaluated in **configured list order**, with the **Primary pack** at index 0:
 1. If two or more packs define an agent (or bot) with the **same slug**, the **Primary pack wins** (and among non-primary packs, whichever pack appears earlier in the list wins).
 2. Lower-priority packs' conflicting slugs are shadowed without modifying their files.
-3. Click **Set as primary** on any pack in the **Packs** tab to promote it to index 0; active overrides are shown inline.
+3. Click **Make primary** on any pack in the **Packs** tab to promote it to index 0; active overrides are shown inline.
 
 ## Creating & Editing Packs
 
-- Click **Create a new pack** in the **Packs** tab to scaffold a valid local pack folder (with optional `git init` + initial commit) pre-populated with `pack-bot`, `captain`, `cody`, `doug`, `danny`, and their skills.
+- Click **Add pack → Create new** in the **Packs** tab to scaffold a valid local pack folder (with optional `git init` + initial commit) pre-populated with `pack-bot`, `captain`, `cody`, `doug`, `danny`, and their skills.
 - **Existing bots stay current:** after every pack sync, each installed bot whose `SOUL.md` carries an `orca-agent-packs:bot=<slug>` tag is re-applied from its winning pack template (`SOUL.md`, skills, harness settings, automations) whenever the rendered template changed. `MEMORY.md`, `bot.json`, and the bot name are never touched; untagged bots are left alone.
 - Edits to local folder packs save directly to disk (and commit automatically if the folder is a Git repo). Edits to writable Git packs commit and push (or open and squash-merge a PR on protected GitHub branches), queuing offline changes as pending sync.
 

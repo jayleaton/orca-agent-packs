@@ -33,7 +33,7 @@ An Orca plugin that lets you define portable named agents, bot templates, skills
    - Use **Set as primary** to control priority. When two packs define the same agent or bot slug, the **Primary pack wins** (followed by pack list order).
 5. Launch a pack agent:
    - From **Orchestration**: `orca orchestration worker-start --worktree new-child --repo <project> --name doug-task --agent claude --spec "..."`
-   - From the **Agent Packs** sidebar panel: click **Run \<agent\> here** or **Apply (Chat)**
+   - From the **Agent Packs** sidebar panel: pick an agent in the **Agents** tab, then **Run \<agent\>** or **Apply to workspace**
    - From the **Command Palette**: run **Launch agent from pack…**
 
 ## Pack Format
