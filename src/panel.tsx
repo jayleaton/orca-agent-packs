@@ -1,6 +1,7 @@
 import {
   atom,
   Badge,
+  Box,
   Button,
   Callout,
   Card,
@@ -12,14 +13,13 @@ import {
   Heading,
   IconButton,
   Input,
-  KeyValue,
   List,
   ListItem,
   plugin,
   read,
+  RelativeTime,
   Row,
   Select,
-  Separator,
   set,
   Spinner,
   Stack,
@@ -27,6 +27,8 @@ import {
   Tabs,
   Text,
   Textarea,
+  type IconName,
+  type OrcaNode,
   type PanelContext
 } from 'orca'
 import type {
@@ -34,6 +36,7 @@ import type {
   BotBackupEntry,
   BotBackupsState,
   BotTakeoverTarget,
+  FleetBotCounts,
   FleetBotGroup,
   FleetGateQuestion,
   FleetSnapshot,
@@ -90,9 +93,9 @@ const EMPTY_FLEET: FleetSnapshot = {
 }
 
 const UPDATE_POLICY_OPTIONS: { value: UpstreamUpdatePolicy; label: string }[] = [
-  { value: 'notify', label: 'Notify (review diff & Accept / Skip)' },
-  { value: 'auto', label: 'Auto-merge unpinned updates' },
-  { value: 'off', label: 'Off (ignore upstream updates)' }
+  { value: 'notify', label: 'Ask me' },
+  { value: 'auto', label: 'Merge automatically' },
+  { value: 'off', label: 'Ignore' }
 ]
 
 const HARNESS_OPTIONS = [
@@ -794,6 +797,7 @@ async function saveSkillDraft(): Promise<void> {
 }
 
 async function syncPacks(): Promise<void> {
+  set(busyAction, 'sync')
   set(notice, null)
   try {
     const next = await plugin.request('packs.sync')
@@ -803,7 +807,7 @@ async function syncPacks(): Promise<void> {
       set(notice, {
         tone: 'danger',
         title: 'Sync completed with errors',
-        text: `${failed.length} pack(s) failed to sync. See details below.`
+        text: `${failed.length} pack(s) failed to sync. See the Packs tab.`
       })
     } else {
       set(notice, {
@@ -818,6 +822,8 @@ async function syncPacks(): Promise<void> {
       title: 'Sync error',
       text: error instanceof Error ? error.message : String(error)
     })
+  } finally {
+    set(busyAction, null)
   }
 }
 
@@ -1041,122 +1047,6 @@ async function takeoverBackupAction(entry: BotBackupEntry, target: BotTakeoverTa
   } finally {
     set(busyAction, null)
   }
-}
-
-function backupRoleBadge(entry: BotBackupEntry): { tone: 'success' | 'warning' | 'neutral'; label: string } {
-  if (entry.role === 'primary') return { tone: 'success', label: 'Active here' }
-  if (entry.role === 'paused') return { tone: 'warning', label: `Paused — runs on ${entry.ownerName}` }
-  return { tone: 'neutral', label: `Backup — runs on ${entry.ownerName}` }
-}
-
-function BackupTakeoverPicker({ entry, busy }: { entry: BotBackupEntry; busy: string | null }) {
-  const targets = entry.takeoverTargets
-  if (targets.length === 0) return null
-  const chosen = read(takeoverTargetChoice)[entry.botKey]
-  const target = targets.find((t) => takeoverTargetValue(t) === chosen) ?? targets[0]
-  return (
-    <Row gap="xs" align="center" wrap>
-      <Select
-        label={`Take over ${entry.botName} on`}
-        labelHidden
-        value={takeoverTargetValue(target)}
-        disabled={Boolean(busy)}
-        options={targets.map((t) => ({
-          value: takeoverTargetValue(t),
-          label: t.here ? `${t.machine} (this machine)` : t.machine
-        }))}
-        onChange={(value) => set(takeoverTargetChoice, { ...read(takeoverTargetChoice), [entry.botKey]: value })}
-      />
-      <Button
-        variant="outline"
-        size="sm"
-        icon="download"
-        disabled={Boolean(busy)}
-        onPress={() => void takeoverBackupAction(entry, target)}
-      >
-        {busy === `takeover:${entry.botKey}` ? 'Taking over…' : 'Take over'}
-      </Button>
-    </Row>
-  )
-}
-
-function BotBackupsCard({ backups, busy }: { backups: BotBackupsState; busy: string | null }) {
-  if (!backups.enabled) {
-    return (
-      <Callout tone="neutral" title="Bot backups" icon="cloud">
-        <Text size="xs">
-          Pair another Orca machine (Settings → Environments) and bots made from packs are copied to it
-          automatically, so you can take them over there if this machine dies.
-        </Text>
-      </Callout>
-    )
-  }
-  const backupCount = backups.entries.length
-  return (
-    <Collapsible
-      title={`Bot backups & takeover (${backupCount})`}
-      description={
-        backups.lastCycleAt
-          ? `This machine: ${backups.hostName} · last backup ${formatSyncTime(backups.lastCycleAt)}`
-          : `This machine: ${backups.hostName}`
-      }
-      defaultOpen={false}
-    >
-      <Stack gap="sm">
-        {backups.peers.length > 0 ? (
-          <Row gap="xs" wrap>
-            {backups.peers.map((peer) => (
-              <Badge
-                key={peer.name}
-                tone={peer.status === 'ok' ? 'success' : peer.status === 'offline' ? 'neutral' : 'warning'}
-              >
-                {peer.status === 'ok'
-                  ? `${peer.name}: ${peer.backups} backup${peer.backups === 1 ? '' : 's'}`
-                  : `${peer.name}: ${peer.detail ?? peer.status}`}
-              </Badge>
-            ))}
-          </Row>
-        ) : null}
-        {backupCount === 0 ? (
-          <Text size="xs" muted>
-            No backups yet. Bots made from packs are backed up on the next sync.
-          </Text>
-        ) : (
-          <Stack gap="sm">
-            {backups.entries.map((entry) => {
-              const badge = backupRoleBadge(entry)
-              return (
-                <Stack key={entry.botKey} gap="xs">
-                  <List>
-                    <ListItem
-                      title={entry.botName}
-                      description={`${entry.project ? `${entry.project} · ` : ''}backed up ${formatSyncTime(entry.takenAt)} · ${entry.openItems} open item${entry.openItems === 1 ? '' : 's'}`}
-                      icon={entry.role === 'primary' ? 'bot' : entry.role === 'paused' ? 'pause' : 'cloud'}
-                    />
-                  </List>
-                  <Row gap="xs" align="center" wrap>
-                    <Badge tone={badge.tone}>{badge.label}</Badge>
-                    <BackupTakeoverPicker entry={entry} busy={busy} />
-                  </Row>
-                </Stack>
-              )
-            })}
-          </Stack>
-        )}
-        <Row gap="xs">
-          <Button
-            variant="ghost"
-            size="sm"
-            icon="refresh"
-            disabled={Boolean(busy) || backups.running}
-            onPress={() => void syncBackupsNowAction()}
-          >
-            {backups.running ? 'Backing up…' : 'Back up now'}
-          </Button>
-        </Row>
-      </Stack>
-    </Collapsible>
-  )
 }
 
 async function dismissPackBotOnboardingAction(dismissed: boolean): Promise<void> {
@@ -1591,6 +1481,149 @@ export function setup(ctx: PanelContext): void {
   void loadState()
 }
 
+const selectedAgentKey = atom<string | null>(null)
+const expandedInstalledBot = atom<string | null>(null)
+const expandedTemplate = atom<string | null>(null)
+const installedSyncTemplate = atom<Record<string, string>>({})
+const showAddPack = atom(false)
+const confirmRemovePack = atom<string | null>(null)
+
+type ListRow = { title: string; description?: string; icon?: IconName }
+
+function ExpandableList<T>({
+  label,
+  items,
+  keyOf,
+  selectedKey,
+  onToggle,
+  row,
+  detail
+}: {
+  label: string
+  items: readonly T[]
+  keyOf: (item: T) => string
+  selectedKey: string | null
+  onToggle: (key: string) => void
+  row: (item: T) => ListRow
+  detail: (item: T) => OrcaNode
+}) {
+  const index = selectedKey ? items.findIndex((item) => keyOf(item) === selectedKey) : -1
+  const rows = (slice: readonly T[]) =>
+    slice.map((item) => {
+      const key = keyOf(item)
+      const r = row(item)
+      return (
+        <ListItem
+          key={key}
+          title={r.title}
+          description={r.description}
+          icon={r.icon}
+          current={key === selectedKey}
+          onPress={() => onToggle(key)}
+        />
+      )
+    })
+  if (index < 0) return <List label={label}>{rows(items)}</List>
+  const after = items.slice(index + 1)
+  return (
+    <Stack gap="xs">
+      <List label={label}>{rows(items.slice(0, index + 1))}</List>
+      {detail(items[index])}
+      {after.length > 0 ? <List label={`${label}, continued`}>{rows(after)}</List> : null}
+    </Stack>
+  )
+}
+
+function DetailBox({ children }: { children?: OrcaNode }) {
+  return (
+    <Box border radius="md" padding="sm" background="muted" gap="sm">
+      {children}
+    </Box>
+  )
+}
+
+function toggleKey(target: typeof selectedAgentKey, key: string): void {
+  set(target, read(target) === key ? null : key)
+}
+
+function joinParts(parts: readonly (string | undefined | false | null)[]): string {
+  return parts.filter((p): p is string => Boolean(p)).join(' · ')
+}
+
+function plural(n: number, word: string): string {
+  return `${n} ${word}${n === 1 ? '' : 's'}`
+}
+
+function SkillPicker({
+  skills,
+  available,
+  disabled,
+  emptyText,
+  onToggle
+}: {
+  skills: readonly string[]
+  available: readonly string[]
+  disabled: boolean
+  emptyText: string
+  onToggle: (skill: string, checked: boolean) => void
+}) {
+  return (
+    <Collapsible title={`Skills (${skills.length}/${available.length})`}>
+      {available.length === 0 ? (
+        <Text muted size="xs">
+          {emptyText}
+        </Text>
+      ) : (
+        <Stack gap="xs">
+          {available.map((skill) => (
+            <Checkbox
+              key={skill}
+              label={skill}
+              checked={skills.includes(skill)}
+              disabled={disabled}
+              onChange={(checked) => onToggle(skill, checked)}
+            />
+          ))}
+        </Stack>
+      )}
+    </Collapsible>
+  )
+}
+
+function harnessOptionsFor(harness: string) {
+  return HARNESS_OPTIONS.some((o) => o.value === harness)
+    ? HARNESS_OPTIONS
+    : [...HARNESS_OPTIONS, { value: harness, label: harness }]
+}
+
+function EditorActions({
+  saving,
+  onSave,
+  onCancel,
+  onReset
+}: {
+  saving: boolean
+  onSave: () => void
+  onCancel: () => void
+  onReset?: () => void
+}) {
+  return (
+    <Row gap="xs" wrap>
+      <Button variant="solid" size="sm" icon="check" disabled={saving} onPress={onSave}>
+        {saving ? 'Saving…' : 'Save'}
+      </Button>
+      <Button variant="ghost" size="sm" disabled={saving} onPress={onCancel}>
+        Cancel
+      </Button>
+      {onReset ? (
+        <Button variant="ghost" size="sm" tone="danger" disabled={saving} onPress={onReset}>
+          Discard local edits
+        </Button>
+      ) : null}
+    </Row>
+  )
+}
+
 function AgentEditor({
   draft,
   data,
@@ -1603,22 +1636,15 @@ function AgentEditor({
   const pack = data.packs.find((p) => p.slug === draft.packSlug) ?? data.packs[0]
   const availableSkills = Array.from(new Set([...(pack?.skills ?? []), ...draft.skills])).sort()
   const packOptions = data.packs.map((p) => ({ value: p.slug, label: p.slug }))
-  const harnessOptions = HARNESS_OPTIONS.some((o) => o.value === draft.harness)
-    ? HARNESS_OPTIONS
-    : [...HARNESS_OPTIONS, { value: draft.harness, label: draft.harness }]
-
   const heading =
     draft.mode === 'create'
-      ? 'New Agent'
+      ? 'New agent'
       : draft.mode === 'duplicate'
-        ? 'Duplicate Agent'
+        ? 'Duplicate agent'
         : `Edit ${draft.name || draft.slug}`
 
   return (
-    <Card
-      title={heading}
-      description="Saves to the pack repo (commits & pushes when writable, or saves a local override)."
-    >
+    <Card title={heading} description={`Saved to ${draft.packSlug}.`}>
       <Stack gap="sm">
         {packOptions.length > 1 ? (
           <Select
@@ -1629,7 +1655,6 @@ function AgentEditor({
             onChange={(value) => updateDraft({ packSlug: value })}
           />
         ) : null}
-
         <Input
           label="Name"
           placeholder="Doug"
@@ -1642,39 +1667,34 @@ function AgentEditor({
             })
           }
         />
-
         <Input
-          label="Slug (worktree prefix, e.g. doug-*)"
+          label="Slug"
           placeholder="doug"
           value={draft.slug}
           disabled={saving}
           onChange={(value) => updateDraft({ slug: value })}
         />
-
         <Input
           label="Description"
-          placeholder="Short description of this agent"
+          placeholder="What this agent is for"
           value={draft.description}
           disabled={saving}
           onChange={(value) => updateDraft({ description: value })}
         />
-
         <Select
           label="Harness"
           value={draft.harness}
           disabled={saving}
-          options={harnessOptions}
+          options={harnessOptionsFor(draft.harness)}
           onChange={(value) => updateDraft({ harness: value })}
         />
-
         <Input
-          label="Model (optional)"
-          placeholder="Leave blank for harness default"
+          label="Model"
+          placeholder="Harness default"
           value={draft.model}
           disabled={saving}
           onChange={(value) => updateDraft({ model: value })}
         />
-
         <Select
           label="Effort"
           value={draft.effort || '__default__'}
@@ -1682,77 +1702,41 @@ function AgentEditor({
           options={EFFORT_OPTIONS}
           onChange={(value) => updateDraft({ effort: value })}
         />
-
-        <Field
-          label={`Skills (${draft.skills.length}/${availableSkills.length})`}
-          description="Only checked skills are provisioned into the workspace."
-        >
-          {availableSkills.length === 0 ? (
-            <Text muted size="xs">
-              No skills found in pack {draft.packSlug}.
-            </Text>
-          ) : (
-            <Stack gap="xs">
-              {availableSkills.map((skill) => (
-                <Checkbox
-                  key={skill}
-                  label={skill}
-                  checked={draft.skills.includes(skill)}
-                  disabled={saving}
-                  onChange={(checked) => toggleDraftSkill(skill, checked)}
-                />
-              ))}
-            </Stack>
-          )}
-        </Field>
-
-        <Textarea
-          label="MCP Servers (JSON)"
-          placeholder='{"docs": {"url": "https://mcp.example.com/mcp"}}'
-          rows={4}
-          value={draft.mcpJson}
-          disabled={saving}
-          onChange={(value) => updateDraft({ mcpJson: value })}
-        />
-
         <Textarea
           label="Instructions"
-          placeholder="System instructions for this agent..."
-          rows={8}
+          placeholder="System instructions for this agent…"
+          rows={6}
           value={draft.instructions}
           disabled={saving}
           onChange={(value) => updateDraft({ instructions: value })}
         />
-
-        <Row gap="xs" wrap>
-          <Button
-            variant="solid"
-            icon="check"
+        <SkillPicker
+          skills={draft.skills}
+          available={availableSkills}
+          disabled={saving}
+          emptyText={`No skills in ${draft.packSlug}.`}
+          onToggle={toggleDraftSkill}
+        />
+        <Collapsible title="MCP servers">
+          <Textarea
+            label="MCP servers (JSON)"
+            placeholder='{"docs": {"url": "https://mcp.example.com/mcp"}}'
+            rows={4}
+            value={draft.mcpJson}
             disabled={saving}
-            onPress={() => void saveEditorDraft()}
-          >
-            {saving ? 'Saving…' : 'Save & push'}
-          </Button>
-          <Button
-            variant="ghost"
-            icon="close"
-            disabled={saving}
-            onPress={() => set(editorDraft, null)}
-          >
-            Cancel
-          </Button>
-          {draft.mode === 'edit' && draft.hasLocalChanges && draft.originalSlug ? (
-            <Button
-              variant="ghost"
-              tone="danger"
-              icon="refresh"
-              disabled={saving}
-              onPress={() => void resetAgentOverride(draft.packSlug, draft.originalSlug!)}
-            >
-              Reset local override
-            </Button>
-          ) : null}
-        </Row>
+            onChange={(value) => updateDraft({ mcpJson: value })}
+          />
+        </Collapsible>
+        <EditorActions
+          saving={saving}
+          onSave={() => void saveEditorDraft()}
+          onCancel={() => set(editorDraft, null)}
+          onReset={
+            draft.mode === 'edit' && draft.hasLocalChanges && draft.originalSlug
+              ? () => void resetAgentOverride(draft.packSlug, draft.originalSlug!)
+              : undefined
+          }
+        />
       </Stack>
     </Card>
   )
@@ -1770,22 +1754,15 @@ function BotEditor({
   const pack = data.packs.find((p) => p.slug === draft.packSlug) ?? data.packs[0]
   const availableSkills = Array.from(new Set([...(pack?.skills ?? []), ...draft.skills])).sort()
   const packOptions = data.packs.map((p) => ({ value: p.slug, label: p.slug }))
-  const harnessOptions = HARNESS_OPTIONS.some((o) => o.value === draft.harness)
-    ? HARNESS_OPTIONS
-    : [...HARNESS_OPTIONS, { value: draft.harness, label: draft.harness }]
-
   const heading =
     draft.mode === 'create'
-      ? 'New Bot'
+      ? 'New bot template'
       : draft.mode === 'duplicate'
-        ? 'Duplicate Bot'
-        : `Edit Bot: ${draft.name || draft.slug}`
+        ? 'Duplicate template'
+        : `Edit template: ${draft.name || draft.slug}`
 
   return (
-    <Card
-      title={heading}
-      description="Stored in bots/<slug>/bot.md. Commits & pushes when writable, or saves a local override."
-    >
+    <Card title={heading} description={`Saved to ${draft.packSlug} as bots/${draft.slug || '<slug>'}/bot.md.`}>
       <Stack gap="sm">
         {packOptions.length > 1 ? (
           <Select
@@ -1796,7 +1773,6 @@ function BotEditor({
             onChange={(value) => updateBotDraft({ packSlug: value })}
           />
         ) : null}
-
         <Input
           label="Name"
           placeholder="Captain"
@@ -1809,15 +1785,13 @@ function BotEditor({
             })
           }
         />
-
         <Input
-          label="Slug (bots/<slug>/bot.md)"
+          label="Slug"
           placeholder="captain"
           value={draft.slug}
           disabled={saving}
           onChange={(value) => updateBotDraft({ slug: value })}
         />
-
         <Input
           label="Description"
           placeholder="Per-project coordinator"
@@ -1825,23 +1799,20 @@ function BotEditor({
           disabled={saving}
           onChange={(value) => updateBotDraft({ description: value })}
         />
-
         <Select
           label="Harness"
           value={draft.harness}
           disabled={saving}
-          options={harnessOptions}
+          options={harnessOptionsFor(draft.harness)}
           onChange={(value) => updateBotDraft({ harness: value })}
         />
-
         <Input
-          label="Model (optional)"
-          placeholder="Leave blank for harness default"
+          label="Model"
+          placeholder="Harness default"
           value={draft.model}
           disabled={saving}
           onChange={(value) => updateBotDraft({ model: value })}
         />
-
         <Select
           label="Effort"
           value={draft.effort || '__default__'}
@@ -1849,344 +1820,199 @@ function BotEditor({
           options={EFFORT_OPTIONS}
           onChange={(value) => updateBotDraft({ effort: value })}
         />
-
-        <Field
-          label={`Skills (${draft.skills.length}/${availableSkills.length})`}
-          description="Provisioned into the bot's home folder when synced."
-        >
-          {availableSkills.length === 0 ? (
-            <Text muted size="xs">
-              No skills found in pack {draft.packSlug}.
-            </Text>
-          ) : (
-            <Stack gap="xs">
-              {availableSkills.map((skill) => (
-                <Checkbox
-                  key={skill}
-                  label={skill}
-                  checked={draft.skills.includes(skill)}
-                  disabled={saving}
-                  onChange={(checked) => toggleBotDraftSkill(skill, checked)}
-                />
-              ))}
-            </Stack>
-          )}
-        </Field>
-
         <Textarea
-          label="Automations (JSON array, optional)"
-          placeholder='[{"name": "Sweep", "schedule": "0 */2 * * *", "prompt": "..."}]'
-          rows={4}
-          value={draft.automationsJson}
-          disabled={saving}
-          onChange={(value) => updateBotDraft({ automationsJson: value })}
-        />
-
-        <Textarea
-          label="SOUL.md instructions"
-          placeholder="Soul and operating rules for this bot..."
-          rows={10}
+          label="SOUL.md"
+          placeholder="Soul and operating rules for this bot…"
+          rows={8}
           value={draft.soul}
           disabled={saving}
           onChange={(value) => updateBotDraft({ soul: value })}
         />
-
-        <Row gap="xs" wrap>
-          <Button
-            variant="solid"
-            icon="check"
+        <SkillPicker
+          skills={draft.skills}
+          available={availableSkills}
+          disabled={saving}
+          emptyText={`No skills in ${draft.packSlug}.`}
+          onToggle={toggleBotDraftSkill}
+        />
+        <Collapsible title="Automations">
+          <Textarea
+            label="Automations (JSON array)"
+            placeholder='[{"name": "Sweep", "schedule": "0 */2 * * *", "prompt": "..."}]'
+            rows={4}
+            value={draft.automationsJson}
             disabled={saving}
-            onPress={() => void saveBotDraft()}
-          >
-            {saving ? 'Saving…' : 'Save & push'}
-          </Button>
-          <Button
-            variant="ghost"
-            icon="close"
-            disabled={saving}
-            onPress={() => set(botEditorDraft, null)}
-          >
-            Cancel
-          </Button>
-          {draft.mode === 'edit' && draft.hasLocalChanges && draft.originalSlug ? (
-            <Button
-              variant="ghost"
-              tone="danger"
-              icon="refresh"
-              disabled={saving}
-              onPress={() => void resetBotOverride(draft.packSlug, draft.originalSlug!)}
-            >
-              Reset local override
-            </Button>
-          ) : null}
-        </Row>
+            onChange={(value) => updateBotDraft({ automationsJson: value })}
+          />
+        </Collapsible>
+        <EditorActions
+          saving={saving}
+          onSave={() => void saveBotDraft()}
+          onCancel={() => set(botEditorDraft, null)}
+          onReset={
+            draft.mode === 'edit' && draft.hasLocalChanges && draft.originalSlug
+              ? () => void resetBotOverride(draft.packSlug, draft.originalSlug!)
+              : undefined
+          }
+        />
       </Stack>
     </Card>
   )
 }
 
-function AgentCard({
+function agentModelLine(item: { harness: string; model?: string; effort?: string }): string {
+  return joinParts([item.harness, item.model, item.effort])
+}
+
+function AgentDetail({
   agent,
   busy,
-  hasWorkspace,
+  workspaceName,
   hasUpstream
 }: {
   agent: PackAgentSummary
   busy: string | null
-  hasWorkspace: boolean
+  workspaceName?: string
   hasUpstream: boolean
 }) {
   const isRunning = busy === `run:${agent.slug}`
-  const isApplying = busy === `apply:${agent.slug}`
-  const isPinning = busy === `pin:agent:${agent.slug}`
-  const metaItems = [
-    { label: 'Harness', value: agent.harness, code: true },
-    ...(agent.model ? [{ label: 'Model', value: agent.model, code: true }] : []),
-    ...(agent.effort ? [{ label: 'Effort', value: agent.effort, code: true }] : []),
-    { label: 'Pack', value: agent.packSlug, code: true },
-    { label: 'Skills', value: agent.skills.length > 0 ? agent.skills.join(', ') : 'None' },
-    ...(agent.mcpServers.length > 0
-      ? [{ label: 'MCP servers', value: agent.mcpServers.join(', '), code: true }]
-      : [])
-  ]
-
   return (
-    <Card
-      title={agent.name}
-      description={agent.description || `Prefix workspace with ${agent.slug}-* to auto-apply.`}
-    >
-      <Stack gap="sm">
-        <Row gap="xs" wrap>
-          <Badge tone="accent">{agent.harness}</Badge>
-          {agent.model ? <Badge tone="neutral">{agent.model}</Badge> : null}
-          {agent.effort ? <Badge tone="warning">{agent.effort}</Badge> : null}
-          <Badge tone="neutral">{agent.skills.length} skills</Badge>
-          {agent.mcpServers.length > 0 ? (
-            <Badge tone="neutral">{agent.mcpServers.length} MCP</Badge>
-          ) : null}
-          {agent.pinned ? <Badge tone="accent">Keep mine</Badge> : null}
-          {agent.hasLocalChanges ? <Badge tone="warning">pending sync</Badge> : null}
-        </Row>
-
-        <Row gap="xs" wrap>
-          <Button
-            variant="solid"
-            icon="play"
-            disabled={!hasWorkspace || Boolean(busy)}
-            onPress={() => void runAgentHere(agent)}
-          >
-            {isRunning ? `Starting ${agent.name}…` : `Run ${agent.name} here`}
-          </Button>
-          <Button
-            variant="outline"
-            icon="check"
-            disabled={!hasWorkspace || Boolean(busy)}
-            onPress={() => void applyAgentToWorkspace(agent)}
-          >
-            {isApplying ? 'Applying…' : 'Apply (Chat)'}
-          </Button>
+    <DetailBox>
+      {agent.description ? <Text size="sm">{agent.description}</Text> : null}
+      <Text muted size="xs">
+        {joinParts([
+          plural(agent.skills.length, 'skill'),
+          agent.mcpServers.length > 0 ? `MCP: ${agent.mcpServers.join(', ')}` : '',
+          `pack ${agent.packSlug}`,
+          agent.pinned ? 'kept mine' : '',
+          agent.hasLocalChanges ? 'pending sync' : ''
+        ])}
+      </Text>
+      <Textarea
+        label="First prompt (optional)"
+        rows={2}
+        value={read(launchPrompt)}
+        disabled={!workspaceName}
+        onChange={(value) => set(launchPrompt, value)}
+      />
+      <Text muted size="xs">
+        {workspaceName ? `Runs in ${workspaceName}.` : 'Open a workspace to run this agent.'}
+      </Text>
+      <Row gap="xs" wrap>
+        <Button
+          variant="solid"
+          size="sm"
+          icon="play"
+          disabled={!workspaceName || Boolean(busy)}
+          onPress={() => void runAgentHere(agent)}
+        >
+          {isRunning ? 'Starting…' : `Run ${agent.name}`}
+        </Button>
+        <Button variant="outline" size="sm" icon="edit" disabled={Boolean(busy)} onPress={() => openEditAgent(agent)}>
+          Edit
+        </Button>
+        <Button variant="ghost" size="sm" icon="copy" disabled={Boolean(busy)} onPress={() => openDuplicateAgent(agent)}>
+          Duplicate
+        </Button>
+        <Button
+          variant="ghost"
+          size="sm"
+          icon="file"
+          tooltip="Write this agent's instructions and skills into the open workspace for its chat"
+          disabled={!workspaceName || Boolean(busy)}
+          onPress={() => void applyAgentToWorkspace(agent)}
+        >
+          {busy === `apply:${agent.slug}` ? 'Applying…' : 'Apply to workspace'}
+        </Button>
+        {hasUpstream ? (
           <Button
             variant="ghost"
-            icon="edit"
+            size="sm"
+            icon="flag"
+            tooltip="Skip this agent when merging upstream template updates"
             disabled={Boolean(busy)}
-            onPress={() => openEditAgent(agent)}
+            onPress={() => void toggleItemPin(agent.packSlug, 'agent', agent.slug, !agent.pinned)}
           >
-            Edit
+            {agent.pinned ? 'Accept upstream' : 'Keep mine'}
           </Button>
-          <Button
-            variant="ghost"
-            icon="copy"
-            disabled={Boolean(busy)}
-            onPress={() => openDuplicateAgent(agent)}
-          >
-            Duplicate
-          </Button>
-          {hasUpstream ? (
-            <Button
-              variant={agent.pinned ? 'outline' : 'ghost'}
-              icon="flag"
-              disabled={Boolean(busy)}
-              onPress={() =>
-                void toggleItemPin(agent.packSlug, 'agent', agent.slug, !agent.pinned)
-              }
-            >
-              {isPinning ? 'Saving…' : agent.pinned ? 'Pinned (Keep mine)' : 'Keep mine'}
-            </Button>
-          ) : null}
-        </Row>
-
-        <Collapsible title="Details & instructions">
-          <Stack gap="xs">
-            <KeyValue label={`${agent.name} settings`} items={metaItems} />
-            {agent.instructionsPreview ? (
-              <Text muted size="xs">
-                {agent.instructionsPreview}
-              </Text>
-            ) : (
-              <Text muted size="xs">
-                No instructions body defined in agent.md.
-              </Text>
-            )}
-          </Stack>
-        </Collapsible>
-      </Stack>
-    </Card>
+        ) : null}
+      </Row>
+    </DetailBox>
   )
 }
 
-function BotCard({
-  bot,
-  busy,
-  projectName,
-  hasUpstream
-}: {
-  bot: PackBotSummary
-  busy: string | null
-  projectName?: string
-  hasUpstream: boolean
-}) {
-  const isSyncing = busy === `bot-sync:${bot.slug}`
-  const isPinning = busy === `pin:bot:${bot.slug}`
-  const metaItems = [
-    { label: 'Harness', value: bot.harness, code: true },
-    ...(bot.model ? [{ label: 'Model', value: bot.model, code: true }] : []),
-    ...(bot.effort ? [{ label: 'Effort', value: bot.effort, code: true }] : []),
-    { label: 'Pack', value: bot.packSlug, code: true },
-    { label: 'Skills', value: bot.skills.length > 0 ? bot.skills.join(', ') : 'None' },
-    ...(bot.automations.length > 0
-      ? [{ label: 'Automations', value: bot.automations.map((a) => a.name).join(', ') }]
-      : [])
-  ]
+function AgentsTab({ data, busy }: { data: PacksSnapshot; busy: string | null }) {
+  const query = read(filterText).trim().toLowerCase()
+  const agents = query
+    ? data.agents.filter((a) =>
+        [a.name, a.slug, a.harness, a.model ?? '', a.description].some((v) => v.toLowerCase().includes(query))
+      )
+    : data.agents
+  const packBySlug = new Map(data.packs.map((p) => [p.slug, p]))
+  const workspaceName = data.activeWorkspace?.name
 
+  if (data.packs.length === 0) {
+    return (
+      <EmptyState title="No packs connected" description="Add a pack in the Packs tab to load agents." icon="package" />
+    )
+  }
   return (
-    <Card
-      title={bot.name}
-      description={bot.description || `Orca bot template from ${bot.packSlug}.`}
-    >
-      <Stack gap="sm">
-        <Row gap="xs" wrap>
-          <Badge tone="accent">{bot.harness}</Badge>
-          {bot.model ? <Badge tone="neutral">{bot.model}</Badge> : null}
-          {bot.effort ? <Badge tone="warning">{bot.effort}</Badge> : null}
-          <Badge tone="neutral">{bot.skills.length} skills</Badge>
-          {bot.automations.length > 0 ? (
-            <Badge tone="neutral">{bot.automations.length} automations</Badge>
-          ) : null}
-          {bot.pinned ? <Badge tone="accent">Keep mine</Badge> : null}
-          {bot.hasLocalChanges ? <Badge tone="warning">pending sync</Badge> : null}
-        </Row>
-
-        <Row gap="xs" wrap>
-          <Button
-            variant="solid"
-            icon="bot"
-            disabled={Boolean(busy)}
-            onPress={() => openNewProjectBot(bot.slug)}
-          >
-            {projectName ? `Create ${bot.name} for ${projectName}` : `Create ${bot.name} for this project`}
-          </Button>
-          <Button
-            variant="outline"
-            icon="refresh"
-            disabled={Boolean(busy)}
-            onPress={() => void syncBotFromPack(bot)}
-          >
-            {isSyncing ? 'Syncing…' : 'Sync bot from pack'}
-          </Button>
-          <Button
-            variant="ghost"
-            icon="edit"
-            disabled={Boolean(busy)}
-            onPress={() => openEditBot(bot)}
-          >
-            Edit
-          </Button>
-          <Button
-            variant="ghost"
-            icon="copy"
-            disabled={Boolean(busy)}
-            onPress={() => openDuplicateBot(bot)}
-          >
-            Duplicate
-          </Button>
-          {hasUpstream ? (
-            <Button
-              variant={bot.pinned ? 'outline' : 'ghost'}
-              icon="flag"
-              disabled={Boolean(busy)}
-              onPress={() => void toggleItemPin(bot.packSlug, 'bot', bot.slug, !bot.pinned)}
-            >
-              {isPinning ? 'Saving…' : bot.pinned ? 'Pinned (Keep mine)' : 'Keep mine'}
-            </Button>
-          ) : null}
-        </Row>
-
-        <Collapsible title="SOUL.md & settings">
-          <Stack gap="xs">
-            <KeyValue label={`${bot.name} settings`} items={metaItems} />
-            {bot.soulPreview ? (
-              <Text muted size="xs">
-                {bot.soulPreview}
-              </Text>
-            ) : (
-              <Text muted size="xs">
-                No SOUL.md body defined in bot.md.
-              </Text>
-            )}
-          </Stack>
-        </Collapsible>
-      </Stack>
-    </Card>
+    <Stack gap="sm">
+      <Row justify="between" align="center">
+        <Text muted size="xs">
+          {plural(data.agents.length, 'agent')}
+        </Text>
+        <Button variant="outline" size="sm" icon="add" disabled={Boolean(busy)} onPress={() => openCreateAgent()}>
+          New agent
+        </Button>
+      </Row>
+      {data.agents.length > 6 ? (
+        <Input
+          label="Filter agents"
+          labelHidden
+          type="search"
+          placeholder="Filter by name, harness or model"
+          value={read(filterText)}
+          onChange={(value) => set(filterText, value)}
+        />
+      ) : null}
+      {agents.length === 0 ? (
+        <EmptyState
+          title={query ? 'No matching agents' : 'No agents yet'}
+          description={query ? 'Try another filter.' : 'Add agents/<name>/agent.md to a pack or press New agent.'}
+          icon="agent"
+        />
+      ) : (
+        <ExpandableList
+          label="Agents"
+          items={agents}
+          keyOf={(a) => `${a.packSlug}:${a.slug}`}
+          selectedKey={read(selectedAgentKey)}
+          onToggle={(key) => toggleKey(selectedAgentKey, key)}
+          row={(a) => ({ title: a.name, description: agentModelLine(a), icon: 'agent' })}
+          detail={(a) => (
+            <AgentDetail
+              agent={a}
+              busy={busy}
+              workspaceName={workspaceName}
+              hasUpstream={Boolean(packBySlug.get(a.packSlug)?.upstreamUrl)}
+            />
+          )}
+        />
+      )}
+    </Stack>
   )
 }
 
 function FleetSummaryPopover({ fleet }: { fleet: FleetSnapshot }) {
-  const { counts, hosts, quotaWarnings, packDrifts } = fleet
   return (
-    <Card title="Fleet · all bots" description="Status bar summary">
-      <Stack gap="sm">
-        <Row gap="xs" wrap>
-          <Badge tone="accent">{counts.running} running</Badge>
-          <Badge tone={counts.needsYou > 0 ? 'danger' : 'neutral'}>{counts.needsYou} need you</Badge>
-          <Badge tone={counts.waiting > 0 ? 'warning' : 'neutral'}>{counts.waiting} waiting</Badge>
-          {counts.failed > 0 ? <Badge tone="danger">{counts.failed} failed</Badge> : null}
-          <Badge tone="success">{counts.doneToday} done today</Badge>
-        </Row>
-
-        <KeyValue
-          label="Hosts & pack health"
-          items={[
-            ...hosts.map((h) => ({
-              label: h.name,
-              value: !h.reachable
-                ? `unreachable${h.error ? ` (${h.error})` : ''}`
-                : h.localhostOnlyWarning
-                  ? `${h.runningWorkers} running · ${h.runningWorkers}/${h.maxSlots} · ⚠ ${h.listenSummary ?? 'localhost only'}`
-                  : `${h.runningWorkers} running · ${h.runningWorkers}/${h.maxSlots} slots · ${h.orcaWindowOpen ? 'Orca open ✓' : 'Orca window closed'}${h.listenSummary ? ` · ${h.listenSummary}` : ''}`
-            })),
-            ...(quotaWarnings.length > 0
-              ? quotaWarnings.map((q) => ({
-                  label: `Quota (${q.source})`,
-                  value: q.message
-                }))
-              : []),
-            ...(packDrifts.length > 0
-              ? packDrifts.map((d) => ({
-                  label: `Pack (${d.packSlug})`,
-                  value: d.drifted
-                    ? `⚠ drift: local @${d.localSha ?? '?'} vs ${d.remoteHost} @${d.remoteSha ?? '?'}`
-                    : `@${d.localSha ?? d.remoteSha ?? '?'} · both hosts ✓`,
-                  code: true
-                }))
-              : [])
-          ]}
-        />
-
+    <Callout tone="neutral" title="Hosts" icon="activity">
+      <Stack gap="xs">
+        <HostList fleet={fleet} />
         <Row gap="xs" wrap>
           <Button
-            variant="solid"
+            variant="outline"
             size="sm"
-            icon="activity"
             onPress={() => {
               set(activeTab, 'fleet')
               void setFleetSummaryOpen(false)
@@ -2194,26 +2020,69 @@ function FleetSummaryPopover({ fleet }: { fleet: FleetSnapshot }) {
           >
             Open Fleet
           </Button>
-          <Button
-            variant="ghost"
-            size="sm"
-            icon="close"
-            onPress={() => void setFleetSummaryOpen(false)}
-          >
+          <Button variant="ghost" size="sm" onPress={() => void setFleetSummaryOpen(false)}>
             Close
           </Button>
         </Row>
       </Stack>
-    </Card>
+    </Callout>
   )
 }
 
-function workerStateTone(state: FleetWorkerRow['state']): 'accent' | 'danger' | 'warning' | 'success' | 'neutral' {
-  if (state === 'running') return 'accent'
-  if (state === 'needs-you' || state === 'failed') return 'danger'
-  if (state === 'waiting') return 'warning'
-  if (state === 'done') return 'success'
-  return 'neutral'
+function HostList({ fleet }: { fleet: FleetSnapshot }) {
+  if (fleet.hosts.length === 0) {
+    return (
+      <Text muted size="xs">
+        No hosts reported yet.
+      </Text>
+    )
+  }
+  return (
+    <List label="Hosts">
+      {fleet.hosts.map((h) => (
+        <ListItem
+          key={h.id}
+          title={h.isLocal ? `${h.name} (this machine)` : h.name}
+          icon={h.reachable ? 'check' : 'warning'}
+          description={
+            h.reachable
+              ? joinParts([
+                  `${h.runningWorkers}/${h.maxSlots} running`,
+                  h.orcaWindowOpen ? '' : 'Orca window closed',
+                  h.localhostOnlyWarning ? 'localhost only' : '',
+                  h.packCommitSha ? `pack ${h.packCommitSha}` : ''
+                ])
+              : `Unreachable${h.error ? `: ${h.error}` : ''}`
+          }
+        />
+      ))}
+    </List>
+  )
+}
+
+function fleetWarnings(fleet: FleetSnapshot): string[] {
+  return [
+    ...fleet.hosts.filter((h) => !h.reachable).map((h) => `${h.name} is unreachable${h.error ? ` (${h.error})` : ''}.`),
+    ...fleet.hosts
+      .filter((h) => h.reachable && h.localhostOnlyWarning)
+      .map((h) => `${h.name} only listens on localhost, so other machines cannot reach it.`),
+    ...fleet.packDrifts
+      .filter((d) => d.drifted)
+      .map((d) => `${d.packSlug} differs on ${d.remoteHost} (${d.remoteSha ?? '?'} vs ${d.localSha ?? '?'} here).`),
+    ...fleet.quotaWarnings.map((q) => `${q.source}: ${q.message}`)
+  ]
+}
+
+function workerStateLabel(state: FleetWorkerRow['state']): string {
+  return state === 'needs-you' ? 'needs you' : state
+}
+
+function workerIcon(w: FleetWorkerRow): IconName {
+  if (w.state === 'failed') return 'error'
+  if (w.mismatchWarning || w.state === 'needs-you') return 'warning'
+  if (w.state === 'running') return 'play'
+  if (w.state === 'done') return 'check'
+  return 'pause'
 }
 
 function itemStatusLabel(status: string): string {
@@ -2222,18 +2091,20 @@ function itemStatusLabel(status: string): string {
   return status
 }
 
+function itemStatusTone(status: string): 'accent' | 'warning' | 'success' | 'neutral' {
+  if (status === 'in_progress') return 'accent'
+  if (status === 'waiting') return 'warning'
+  if (status === 'done') return 'success'
+  return 'neutral'
+}
+
 const FLEET_HISTORY_LIMIT = 5
 
 function isHistoryItem(item: FleetBotGroup['items'][number]): boolean {
   return item.status === 'done' || item.status === 'canceled'
 }
 
-function deriveBotCounts(bot: FleetBotGroup): {
-  running: number
-  waiting: number
-  needsYou: number
-  failed: number
-} {
+function deriveBotCounts(bot: FleetBotGroup): FleetBotCounts {
   if (bot.counts) return bot.counts
   let running = 0
   let waiting = 0
@@ -2255,10 +2126,12 @@ function deriveBotCounts(bot: FleetBotGroup): {
 
 function FleetWorkerList({
   title,
+  botHost,
   workers,
   busy
 }: {
   title: string
+  botHost: string
   workers: FleetWorkerRow[]
   busy: string | null
 }) {
@@ -2266,45 +2139,23 @@ function FleetWorkerList({
   return (
     <List label={`Workers for ${title}`}>
       {workers.map((w) => {
-        const harnessPart = w.harness?.trim() || ''
-        const modelBase = w.model
-          ? `${harnessPart ? `${harnessPart}/` : ''}${w.model}${w.effort ? ` · ${w.effort}` : ''}`
-          : harnessPart
-        const modelPart = modelBase
-          ? w.actualSource === 'configured'
-            ? `${modelBase} (configured)`
-            : modelBase
-          : ''
         const elapsed =
-          w.settledAt || (w.state !== 'failed' && w.state !== 'done')
-            ? formatElapsed(w.startedAt, w.settledAt)
-            : ''
-        const runsTag = w.dispatchCount && w.dispatchCount > 1 ? `×${w.dispatchCount}` : ''
-        const descParts = [
-          ...(w.mismatchWarning ? [`⚠ ${w.mismatchWarning}`] : []),
-          w.worktreeName,
-          w.host,
-          ...(elapsed ? [elapsed] : []),
-          ...(modelPart ? [modelPart] : []),
-          ...(runsTag ? [runsTag] : []),
-          ...(w.note ? [w.note] : [])
-        ]
+          w.settledAt || (w.state !== 'failed' && w.state !== 'done') ? formatElapsed(w.startedAt, w.settledAt) : ''
+        const model = w.model ? `${w.model}${w.actualSource === 'configured' ? ' (configured)' : ''}` : w.harness
         return (
           <ListItem
             key={w.id}
-            title={`${w.agentName} (${w.state})${w.mismatchWarning ? ' · ⚠ mismatch' : ''}`}
-            description={descParts.join(' · ')}
-            icon={
-              w.state === 'failed'
-                ? 'error'
-                : w.mismatchWarning || w.state === 'needs-you'
-                  ? 'warning'
-                  : w.state === 'running'
-                    ? 'play'
-                    : w.state === 'done'
-                      ? 'check'
-                      : 'pause'
-            }
+            title={`${w.agentName} · ${workerStateLabel(w.state)}`}
+            description={joinParts([
+              w.mismatchWarning ? `⚠ ${w.mismatchWarning}` : '',
+              w.worktreeName,
+              w.host !== botHost ? w.host : '',
+              elapsed,
+              model,
+              w.dispatchCount && w.dispatchCount > 1 ? `×${w.dispatchCount}` : '',
+              w.note
+            ])}
+            icon={workerIcon(w)}
             disabled={Boolean(busy)}
             onPress={() =>
               void openWorkerThreadAction({
@@ -2321,13 +2172,60 @@ function FleetWorkerList({
   )
 }
 
+function GateCallout({ botName, item, busy }: { botName: string; item: FleetBotGroup['items'][number]; busy: string | null }) {
+  const gate = item.gate!
+  return (
+    <Callout tone="danger" title={`Needs you${item.number ? ` · #${item.number}` : ''}: ${item.title}`} icon="warning">
+      <Stack gap="xs">
+        {gate.context ? (
+          <Text muted size="xs">
+            {gate.context}
+          </Text>
+        ) : null}
+        <Text size="xs" weight="semibold">
+          {gate.prompt}
+        </Text>
+        <Row gap="xs" wrap>
+          {(gate.options.length > 0 ? gate.options : [{ label: 'Approve', recommended: true }]).map((opt) => (
+            <Button
+              key={opt.label}
+              variant={opt.recommended ? 'solid' : 'outline'}
+              size="sm"
+              disabled={Boolean(busy)}
+              onPress={() => void answerGateAction(gate, opt.label === 'Approve' && gate.options.length === 0 ? 'Approved' : opt.label)}
+            >
+              {opt.label}
+            </Button>
+          ))}
+          <Button
+            variant="ghost"
+            size="sm"
+            icon="open-external"
+            disabled={Boolean(busy)}
+            onPress={() =>
+              void openWorkerThreadAction({
+                workspaceId: gate.threadWorkspaceId,
+                terminalId: gate.threadTerminalId,
+                botName,
+                environment: item.environment
+              })
+            }
+          >
+            Open thread
+          </Button>
+        </Row>
+      </Stack>
+    </Callout>
+  )
+}
+
 function FleetItemRow({
-  botName,
+  bot,
   item,
   showWorkers,
   busy
 }: {
-  botName: string
+  bot: FleetBotGroup
   item: FleetBotGroup['items'][number]
   showWorkers: boolean
   busy: string | null
@@ -2335,95 +2233,27 @@ function FleetItemRow({
   return (
     <Stack gap="xs">
       {item.status === 'needs_you' && item.gate ? (
-        <Callout
-          tone="danger"
-          title={`Needs you${item.number ? ` · #${item.number}` : ''}: ${item.title}`}
-          icon="warning"
-        >
-          <Stack gap="xs">
-            {item.gate.context ? (
-              <Text muted size="xs">
-                {item.gate.context}
-              </Text>
-            ) : null}
-            <Text size="xs" weight="semibold">
-              {item.gate.prompt}
-            </Text>
-            <Row gap="xs" wrap>
-              {item.gate.options.map((opt) => (
-                <Button
-                  key={opt.label}
-                  variant={opt.recommended ? 'solid' : 'outline'}
-                  size="sm"
-                  disabled={Boolean(busy)}
-                  onPress={() => void answerGateAction(item.gate!, opt.label)}
-                >
-                  {opt.label}
-                </Button>
-              ))}
-              {item.gate.options.length === 0 ? (
-                <Button
-                  variant="solid"
-                  size="sm"
-                  disabled={Boolean(busy)}
-                  onPress={() => void answerGateAction(item.gate!, 'Approved')}
-                >
-                  Approve
-                </Button>
-              ) : null}
-              <Button
-                variant="ghost"
-                size="sm"
-                icon="open-external"
-                disabled={Boolean(busy)}
-                onPress={() =>
-                  void openWorkerThreadAction({
-                    workspaceId: item.gate?.threadWorkspaceId,
-                    terminalId: item.gate?.threadTerminalId,
-                    botName,
-                    environment: item.environment
-                  })
-                }
-              >
-                Open thread
-              </Button>
-            </Row>
-          </Stack>
-        </Callout>
+        <GateCallout botName={bot.botName} item={item} busy={busy} />
       ) : (
         <Row gap="xs" align="center" wrap>
-          <Badge
-            tone={
-              item.status === 'in_progress'
-                ? 'accent'
-                : item.status === 'waiting'
-                  ? 'warning'
-                  : item.status === 'done'
-                    ? 'success'
-                    : 'neutral'
-            }
-          >
-            {itemStatusLabel(item.status)}
-          </Badge>
+          <Badge tone={itemStatusTone(item.status)}>{itemStatusLabel(item.status)}</Badge>
           <Text size="sm" weight="medium">
             {item.number ? `#${item.number} ` : ''}
             {item.title}
           </Text>
           {!showWorkers && item.workers.length > 0 ? (
             <Text muted size="xs">
-              · {item.workers.length} {item.workers.length === 1 ? 'worker' : 'workers'}
+              {plural(item.workers.length, 'worker')}
             </Text>
           ) : null}
         </Row>
       )}
-
       {item.waitNote ? (
         <Text muted size="xs">
           Waiting: {item.waitNote}
         </Text>
       ) : null}
-
-      {showWorkers ? <FleetWorkerList title={item.title} workers={item.workers} busy={busy} /> : null}
+      {showWorkers ? <FleetWorkerList title={item.title} botHost={bot.host} workers={item.workers} busy={busy} /> : null}
     </Stack>
   )
 }
@@ -2431,145 +2261,176 @@ function FleetItemRow({
 const expandedFleetBotsState = atom<Record<string, boolean>>('fleet-expanded-bots', {})
 const expandedFleetHistoryState = atom<Record<string, boolean>>('fleet-expanded-history', {})
 
-function FleetTab({
-  fleet,
-  busy
+function botAttention(bot: FleetBotGroup): number {
+  const c = deriveBotCounts(bot)
+  if (c.needsYou > 0 || c.failed > 0) return 0
+  if (c.running > 0) return 1
+  if (c.waiting > 0) return 2
+  return bot.items.some((it) => !isHistoryItem(it)) ? 3 : 4
+}
+
+function botStatusLine(bot: FleetBotGroup): string {
+  const c = deriveBotCounts(bot)
+  const busyParts = [
+    c.needsYou > 0 ? `${c.needsYou} needs you` : '',
+    c.failed > 0 ? `${c.failed} failed` : '',
+    c.running > 0 ? `${c.running} running` : '',
+    c.waiting > 0 ? `${c.waiting} waiting` : ''
+  ]
+  const idle = busyParts.every((p) => !p)
+  return joinParts([bot.host, ...busyParts, idle ? 'idle' : '', `${bot.activeWorkers}/${bot.maxParallelWorkers} slots`])
+}
+
+function botIcon(bot: FleetBotGroup): IconName {
+  const c = deriveBotCounts(bot)
+  if (c.needsYou > 0 || c.failed > 0) return 'warning'
+  if (c.running > 0) return 'play'
+  if (c.waiting > 0) return 'pause'
+  return 'bot'
+}
+
+function FleetBotSection({
+  bot,
+  expanded,
+  historyOpen,
+  busy,
+  onToggle,
+  onToggleHistory
 }: {
-  fleet: FleetSnapshot
+  bot: FleetBotGroup
+  expanded: boolean
+  historyOpen: boolean
   busy: string | null
+  onToggle: () => void
+  onToggleHistory: () => void
 }) {
-  const { counts, bots } = fleet
+  const activeItems = bot.items.filter((it) => !isHistoryItem(it))
+  const historyItems = bot.items.filter(isHistoryItem).slice(0, FLEET_HISTORY_LIMIT)
+  return (
+    <Box border radius="md" padding="xs" gap="xs">
+      <List label={`Bot ${bot.botName}`}>
+        <ListItem
+          title={bot.projectName && bot.projectName !== bot.botName ? `${bot.botName} · ${bot.projectName}` : bot.botName}
+          description={botStatusLine(bot)}
+          icon={botIcon(bot)}
+          current={expanded}
+          onPress={onToggle}
+        />
+      </List>
+      {activeItems.map((item) => (
+        <FleetItemRow key={item.uid} bot={bot} item={item} showWorkers={expanded} busy={busy} />
+      ))}
+      {expanded && activeItems.length === 0 ? (
+        <Text muted size="xs">
+          No active jobs.
+        </Text>
+      ) : null}
+      {expanded && historyItems.length > 0 ? (
+        <Stack gap="xs">
+          <Row>
+            <Button variant="ghost" size="sm" icon={historyOpen ? 'collapse' : 'expand'} onPress={onToggleHistory}>
+              {historyOpen ? 'Hide recent' : `Recent (${historyItems.length})`}
+            </Button>
+          </Row>
+          {historyOpen
+            ? historyItems.map((item) => <FleetItemRow key={item.uid} bot={bot} item={item} showWorkers busy={busy} />)
+            : null}
+        </Stack>
+      ) : null}
+    </Box>
+  )
+}
+
+function FleetTab({ fleet, busy }: { fleet: FleetSnapshot; busy: string | null }) {
+  const { counts } = fleet
   const expandedBots = read(expandedFleetBotsState)
   const expandedHistory = read(expandedFleetHistoryState)
-  const defaultExpandedSet = new Set(fleet.defaultExpandedBotIds ?? [])
-
-  const toggleBot = (botId: string) => {
-    const cur = read(expandedFleetBotsState)
-    const wasOpen = botId in cur ? Boolean(cur[botId]) : defaultExpandedSet.has(botId)
-    set(expandedFleetBotsState, { ...cur, [botId]: !wasOpen })
-  }
+  const defaultExpanded = new Set(fleet.defaultExpandedBotIds ?? [])
+  const isExpanded = (botId: string) =>
+    botId in expandedBots ? Boolean(expandedBots[botId]) : defaultExpanded.has(botId)
+  const toggleBot = (botId: string) =>
+    set(expandedFleetBotsState, { ...read(expandedFleetBotsState), [botId]: !isExpanded(botId) })
   const toggleHistory = (botId: string) => {
     const cur = read(expandedFleetHistoryState)
     set(expandedFleetHistoryState, { ...cur, [botId]: !cur[botId] })
   }
 
-  return (
-    <Stack gap="md">
-      <Row gap="xs" wrap>
-        <Badge tone={counts.running > 0 ? 'accent' : 'neutral'}>Running: {counts.running}</Badge>
-        <Badge tone={counts.needsYou > 0 ? 'danger' : 'neutral'}>Needs you: {counts.needsYou}</Badge>
-        <Badge tone={counts.waiting > 0 ? 'warning' : 'neutral'}>Waiting: {counts.waiting}</Badge>
-        {counts.failed > 0 ? <Badge tone="danger">Failed: {counts.failed}</Badge> : null}
-        <Badge tone={counts.doneToday > 0 ? 'success' : 'neutral'}>Done today: {counts.doneToday}</Badge>
-      </Row>
+  const bots = [...fleet.bots].sort((a, b) => botAttention(a) - botAttention(b))
+  const shown = bots.filter((b) => botAttention(b) < 4 || isExpanded(b.botId))
+  const idle = bots.filter((b) => !shown.includes(b))
+  const warnings = fleetWarnings(fleet)
+  const reachable = fleet.hosts.filter((h) => h.reachable).length
+  const summary = joinParts([
+    counts.needsYou > 0 ? `${counts.needsYou} needs you` : '',
+    counts.failed > 0 ? `${counts.failed} failed` : '',
+    counts.running > 0 ? `${counts.running} running` : '',
+    counts.waiting > 0 ? `${counts.waiting} waiting` : '',
+    counts.doneToday > 0 ? `${counts.doneToday} done today` : ''
+  ])
 
+  return (
+    <Stack gap="sm">
+      <Text muted size="xs">
+        {joinParts([
+          summary || 'Nothing running',
+          fleet.hosts.length > 0 ? `${reachable}/${fleet.hosts.length} hosts online` : ''
+        ])}
+      </Text>
+      {warnings.length > 0 ? (
+        <Callout tone="warning" title="Fleet warnings" icon="warning">
+          <Stack gap="xs">
+            {warnings.map((w) => (
+              <Text key={w} size="xs">
+                {w}
+              </Text>
+            ))}
+          </Stack>
+        </Callout>
+      ) : null}
       {bots.length === 0 ? (
         <EmptyState
-          title="No bots active"
-          description="Set up a bot in the Bots tab or start pack workers to see live fleet activity across hosts."
+          title="No bots yet"
+          description="Create a bot for a project in the Bots tab and its jobs and workers show up here."
           icon="activity"
         />
       ) : (
         <Stack gap="sm">
-          {bots.map((bot: FleetBotGroup) => {
-            const botCounts = deriveBotCounts(bot)
-            const activeItems = bot.items.filter((it) => !isHistoryItem(it))
-            const historyItems = bot.items.filter((it) => isHistoryItem(it)).slice(0, FLEET_HISTORY_LIMIT)
-            const isExpanded =
-              bot.botId in expandedBots
-                ? Boolean(expandedBots[bot.botId])
-                : defaultExpandedSet.has(bot.botId)
-            const isHistoryOpen = Boolean(expandedHistory[bot.botId])
-            const title = bot.projectName ? `${bot.botName} · ${bot.projectName}` : bot.botName
-            const statParts: string[] = [
-              bot.host,
-              `${bot.activeWorkers}/${bot.maxParallelWorkers} slots`
-            ]
-            if (botCounts.running > 0) statParts.push(`${botCounts.running} running`)
-            if (botCounts.needsYou > 0) statParts.push(`${botCounts.needsYou} needs you`)
-            if (botCounts.waiting > 0) statParts.push(`${botCounts.waiting} waiting`)
-            if (botCounts.failed > 0) statParts.push(`${botCounts.failed} failed`)
-            if (
-              botCounts.running === 0 &&
-              botCounts.needsYou === 0 &&
-              botCounts.waiting === 0 &&
-              botCounts.failed === 0
-            ) {
-              statParts.push(historyItems.length > 0 ? `Idle · ${historyItems.length} recent` : 'Idle')
-            }
-
-            return (
-              <Card key={bot.botId}>
-                <Stack gap="xs">
-                  <List label={`Bot ${bot.botName}`}>
-                    <ListItem
-                      title={title}
-                      description={statParts.join(' · ')}
-                      icon={
-                        botCounts.needsYou > 0 || botCounts.failed > 0
-                          ? 'warning'
-                          : botCounts.running > 0
-                            ? 'play'
-                            : botCounts.waiting > 0
-                              ? 'pause'
-                              : 'bot'
-                      }
-                      onPress={() => toggleBot(bot.botId)}
-                    />
-                  </List>
-
-                  {activeItems.length > 0 ? (
-                    <Stack gap="xs">
-                      {activeItems.map((item) => (
-                        <FleetItemRow
-                          key={item.uid}
-                          botName={bot.botName}
-                          item={item}
-                          showWorkers={isExpanded}
-                          busy={busy}
-                        />
-                      ))}
-                    </Stack>
-                  ) : isExpanded ? (
-                    <Text muted size="xs">
-                      No active jobs for {bot.botName}.
-                    </Text>
-                  ) : null}
-
-                  {isExpanded && historyItems.length > 0 ? (
-                    <Stack gap="xs">
-                      <Row gap="xs" align="center">
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          onPress={() => toggleHistory(bot.botId)}
-                        >
-                          {isHistoryOpen
-                            ? `Hide history (${historyItems.length})`
-                            : `History (${historyItems.length})`}
-                        </Button>
-                      </Row>
-                      {isHistoryOpen ? (
-                        <Stack gap="xs">
-                          {historyItems.map((item) => (
-                            <FleetItemRow
-                              key={item.uid}
-                              botName={bot.botName}
-                              item={item}
-                              showWorkers
-                              busy={busy}
-                            />
-                          ))}
-                        </Stack>
-                      ) : null}
-                    </Stack>
-                  ) : null}
-                </Stack>
-              </Card>
-            )
-          })}
+          {shown.map((bot) => (
+            <FleetBotSection
+              key={bot.botId}
+              bot={bot}
+              expanded={isExpanded(bot.botId)}
+              historyOpen={Boolean(expandedHistory[bot.botId])}
+              busy={busy}
+              onToggle={() => toggleBot(bot.botId)}
+              onToggleHistory={() => toggleHistory(bot.botId)}
+            />
+          ))}
+          {idle.length > 0 ? (
+            <Stack gap="xs">
+              <Text muted size="xs" weight="medium">
+                {`Idle (${idle.length})`}
+              </Text>
+              <List label="Idle bots">
+                {idle.map((bot) => (
+                  <ListItem
+                    key={bot.botId}
+                    title={bot.botName}
+                    description={botStatusLine(bot)}
+                    icon="bot"
+                    onPress={() => toggleBot(bot.botId)}
+                  />
+                ))}
+              </List>
+            </Stack>
+          ) : null}
         </Stack>
       )}
+      {fleet.hosts.length > 0 ? (
+        <Collapsible title={`Hosts (${fleet.hosts.length})`}>
+          <HostList fleet={fleet} />
+        </Collapsible>
+      ) : null}
     </Stack>
   )
 }
@@ -2588,12 +2449,9 @@ function ProjectBotWizard({
       value: `${p.hostId}:${p.id}`,
       label: `${p.name} (${p.host}${p.kind === 'folder' ? ' · folder' : ''})`
     })),
-    { value: '__custom__', label: 'Custom project name…' }
+    { value: '__custom__', label: 'Other project name…' }
   ]
-  const templateOptions = data.bots.map((b) => ({
-    value: b.slug,
-    label: `${b.name} (${b.harness}${b.model ? ` · ${b.model}` : ''})`
-  }))
+  const templateOptions = data.bots.map((b) => ({ value: b.slug, label: b.name }))
   const templateBot = resolveBotTemplate(data, draft.templateSlug)
   const existingForProject = templateBot
     ? findExistingTemplateProjectBot(data, templateBot, draft.projectName)
@@ -2603,10 +2461,7 @@ function ProjectBotWizard({
   const templateName = templateBot?.name ?? 'bot'
 
   return (
-    <Card
-      title="New bot for a project"
-      description="Choose a template and project to preview the bot’s settings."
-    >
+    <Card title="New bot for a project" description="Pick a template and project, then confirm once in Orca.">
       <Stack gap="sm">
         <Select
           label="Template"
@@ -2622,7 +2477,6 @@ function ProjectBotWizard({
           options={projectOptions}
           onChange={(val) => selectBotProject(val)}
         />
-
         {draft.projectKey === '__custom__' ? (
           <Input
             label="Project name"
@@ -2634,16 +2488,9 @@ function ProjectBotWizard({
         ) : null}
 
         {existingForProject ? (
-          <Callout
-            tone="warning"
-            title={`This project already has a ${templateName}: ${existingForProject.name}`}
-            icon="bot"
-          >
+          <Callout tone="warning" title={`${existingForProject.name} already covers this project`} icon="bot">
             <Stack gap="xs">
-              <Text size="xs">
-                One {templateName} per project. Open or re-sync {existingForProject.name}, or
-                choose another template above.
-              </Text>
+              <Text size="xs">One {templateName} per project. Re-sync it, or choose another template.</Text>
               <Row gap="xs" wrap>
                 {templateBot ? (
                   <Button
@@ -2656,7 +2503,7 @@ function ProjectBotWizard({
                       void syncBotFromPack(templateBot, existingForProject.folder)
                     }}
                   >
-                    Sync existing {templateName} ({existingForProject.name})
+                    Re-sync {existingForProject.name}
                   </Button>
                 ) : null}
                 <Button
@@ -2670,7 +2517,7 @@ function ProjectBotWizard({
                     })
                   }
                 >
-                  Open existing {templateName}
+                  Open
                 </Button>
               </Row>
             </Stack>
@@ -2683,28 +2530,20 @@ function ProjectBotWizard({
               disabled={saving}
               onChange={(val) => set(projectBotDraft, { ...draft, botName: val })}
             />
-            <KeyValue
-              label={`Prefilled from ${templateName} template`}
-              items={[
-                { label: 'Project / Host', value: `${draft.projectName.trim() || '—'} (${draft.host})`, code: true },
-                ...(draft.repoPath ? [{ label: 'Repo path', value: draft.repoPath, code: true }] : []),
-                {
-                  label: 'Harness / Model / Effort',
-                  value: `${draft.harness} · ${draft.model || 'default'} · ${draft.effort}`,
-                  code: true
-                },
-                { label: 'Max parallel workers', value: String(draft.maxParallelWorkers), code: true },
-                { label: 'Skills', value: `${draft.skills.length}: ${draft.skills.join(', ')}` },
-                {
-                  label: 'Automations',
-                  value:
-                    draft.automations.length > 0
-                      ? draft.automations.map((a) => `${a.name} (${a.schedule})`).join(', ')
-                      : 'None'
-                }
-              ]}
-            />
-            <Collapsible title="Review prefilled SOUL.md & skills">
+            <Text muted size="xs">
+              {joinParts([
+                agentModelLine({
+                  harness: draft.harness,
+                  model: draft.model || undefined,
+                  effort: draft.effort === '__default__' ? undefined : draft.effort
+                }),
+                `on ${draft.host}`,
+                `${draft.maxParallelWorkers} workers`,
+                plural(draft.skills.length, 'skill'),
+                draft.automations.length > 0 ? plural(draft.automations.length, 'automation') : ''
+              ])}
+            </Text>
+            <Collapsible title="Review SOUL.md & skills">
               <Stack gap="xs">
                 <Textarea
                   label="SOUL.md (project & roster filled in)"
@@ -2738,18 +2577,14 @@ function ProjectBotWizard({
         <Row gap="xs" wrap>
           <Button
             variant="solid"
+            size="sm"
             icon="bot"
             disabled={saving || Boolean(existingForProject) || !templateBot}
             onPress={() => void prepareProjectBotAction()}
           >
             {saving ? 'Preparing…' : 'Confirm & watch for new bot'}
           </Button>
-          <Button
-            variant="ghost"
-            icon="close"
-            disabled={saving}
-            onPress={() => set(projectBotDraft, null)}
-          >
+          <Button variant="ghost" size="sm" disabled={saving} onPress={() => set(projectBotDraft, null)}>
             Cancel
           </Button>
         </Row>
@@ -2760,124 +2595,487 @@ function ProjectBotWizard({
 
 function SkillEditor({ draft, saving }: { draft: SkillEditorDraft; saving: boolean }) {
   return (
-    <Card
-      title={`New skill in ${draft.packSlug}`}
-      description="Creates skills/<slug>/SKILL.md and pushes to your pack so all devices get it."
-    >
+    <Card title={`New skill in ${draft.packSlug}`} description="Creates skills/<slug>/SKILL.md in the pack.">
       <Stack gap="sm">
         <Input
           label="Skill slug"
-          placeholder="e.g. github-git"
+          placeholder="github-git"
           value={draft.slug}
           disabled={saving}
           onChange={(value) => set(skillEditorDraft, { ...draft, slug: value })}
         />
         <Input
-          label="Description (optional)"
-          placeholder="Short description for SKILL.md frontmatter"
+          label="Description"
+          placeholder="When to use this skill"
           value={draft.description}
           disabled={saving}
           onChange={(value) => set(skillEditorDraft, { ...draft, description: value })}
         />
         <Textarea
           label="SKILL.md content"
-          placeholder="Skill instructions..."
+          placeholder="Skill instructions…"
           rows={8}
           value={draft.content}
           disabled={saving}
           onChange={(value) => set(skillEditorDraft, { ...draft, content: value })}
         />
-        <Row gap="xs">
-          <Button
-            variant="solid"
-            icon="check"
-            disabled={saving}
-            onPress={() => void saveSkillDraft()}
-          >
-            {saving ? 'Saving…' : 'Save & push skill'}
-          </Button>
-          <Button
-            variant="ghost"
-            icon="close"
-            disabled={saving}
-            onPress={() => set(skillEditorDraft, null)}
-          >
-            Cancel
-          </Button>
-        </Row>
+        <EditorActions saving={saving} onSave={() => void saveSkillDraft()} onCancel={() => set(skillEditorDraft, null)} />
       </Stack>
     </Card>
   )
 }
 
-function PackBotOnboardingCard({
+function PackBotOnboardingCard({ data, busy }: { data: PacksSnapshot; busy: string | null }) {
+  const ob = data.packBotOnboarding
+  if (ob.installed || ob.dismissed) return null
+  return (
+    <Callout tone="neutral" title="Set up Pack Bot?" icon="bot">
+      <Stack gap="xs">
+        {ob.pending ? (
+          <>
+            <Text size="xs">
+              In Orca&apos;s Bots sidebar press <Code>New bot</Code>, keep any name and press <Code>Create</Code>.
+              Agent Packs applies the Pack Bot template and wakes it.
+            </Text>
+            <Row gap="xs">
+              <Button variant="ghost" size="sm" disabled={Boolean(busy)} onPress={() => void cancelPendingCaptainAction()}>
+                Cancel
+              </Button>
+            </Row>
+          </>
+        ) : (
+          <>
+            <Text size="xs">Pack Bot creates a bot for any project when you ask it in chat.</Text>
+            <Row gap="xs" wrap>
+              <Button
+                variant="solid"
+                size="sm"
+                icon="bot"
+                disabled={Boolean(busy)}
+                onPress={() => void startPackBotSetupAction()}
+              >
+                {busy === 'setup-pack-bot' ? 'Preparing…' : 'Set up Pack Bot'}
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={Boolean(busy)}
+                onPress={() => void dismissPackBotOnboardingAction(true)}
+              >
+                Not now
+              </Button>
+            </Row>
+          </>
+        )}
+      </Stack>
+    </Callout>
+  )
+}
+
+function PackBotStatus({ data, busy }: { data: PacksSnapshot; busy: string | null }) {
+  const ob = data.packBotOnboarding
+  const bot = ob.installedBot
+  if (ob.installed && bot) {
+    const example = data.bots.find((b) => b.slug === 'captain')?.name ?? data.bots[0]?.name ?? 'a bot'
+    return (
+      <Box border radius="md" padding="sm" gap="xs">
+        <Row justify="between" align="center">
+          <Text size="sm" weight="medium">
+            {`${bot.name} ready`}
+          </Text>
+          {!bot.linkedHost ? (
+            <Row gap="xs">
+              <IconButton
+                icon="open-external"
+                label="Open Pack Bot"
+                size="sm"
+                variant="ghost"
+                disabled={Boolean(busy)}
+                onPress={() =>
+                  void openWorkerThreadAction({ workspaceId: `folder:${bot.folderPath}`, botName: bot.name })
+                }
+              />
+              <IconButton
+                icon="refresh"
+                label="Re-sync Pack Bot"
+                size="sm"
+                variant="ghost"
+                disabled={Boolean(busy)}
+                onPress={() => void startPackBotSetupAction()}
+              />
+            </Row>
+          ) : null}
+        </Row>
+        <Text muted size="xs">
+          {bot.linkedHost
+            ? `Runs on ${bot.linkedHost}.`
+            : `Ask it “Set up ${example} for ${data.activeWorkspace?.projectName || 'my-repo'}”, or use the button below.`}
+        </Text>
+      </Box>
+    )
+  }
+  if (ob.dismissed) {
+    return (
+      <Row justify="between" align="center" wrap>
+        <Text muted size="xs">
+          Pack Bot is not set up.
+        </Text>
+        <Button variant="outline" size="sm" icon="bot" disabled={Boolean(busy)} onPress={() => void startPackBotSetupAction()}>
+          Set up Pack Bot
+        </Button>
+      </Row>
+    )
+  }
+  return null
+}
+
+function PendingBotCallout({ data, busy }: { data: PacksSnapshot; busy: string | null }) {
+  const pending = data.pendingCaptain
+  if (!pending || pending.templateSlug === 'pack-bot') return null
+  return (
+    <Callout tone="warning" title={`Waiting for ${pending.botName}`} icon="bot">
+      <Stack gap="xs">
+        <Text size="xs">
+          In Orca&apos;s Bots sidebar press <Code>New bot</Code>, name it <Code>{pending.botName}</Code>, pick agent{' '}
+          <Code>{pending.harness}</Code> and press <Code>Create</Code>. The template applies automatically.
+        </Text>
+        <Row gap="xs">
+          <Button variant="ghost" size="sm" disabled={Boolean(busy)} onPress={() => void cancelPendingCaptainAction()}>
+            Cancel watch
+          </Button>
+        </Row>
+      </Stack>
+    </Callout>
+  )
+}
+
+type InstalledBot = PacksSnapshot['installedBots'][number]
+
+function backupFor(data: PacksSnapshot, ib: InstalledBot): BotBackupEntry | undefined {
+  return data.backups.entries.find((e) => e.botKey === ib.id)
+}
+
+function isStandby(entry?: BotBackupEntry): boolean {
+  return entry?.role === 'paused' || entry?.role === 'standby'
+}
+
+function TakeoverPicker({ entry, busy }: { entry: BotBackupEntry; busy: string | null }) {
+  const targets = entry.takeoverTargets
+  if (targets.length === 0) return null
+  const chosen = read(takeoverTargetChoice)[entry.botKey]
+  const target = targets.find((t) => takeoverTargetValue(t) === chosen) ?? targets[0]
+  return (
+    <Row gap="xs" align="center" wrap>
+      {targets.length > 1 ? (
+        <Select
+          label={`Take over ${entry.botName} on`}
+          labelHidden
+          value={takeoverTargetValue(target)}
+          disabled={Boolean(busy)}
+          options={targets.map((t) => ({
+            value: takeoverTargetValue(t),
+            label: t.here ? `${t.machine} (here)` : t.machine
+          }))}
+          onChange={(value) => set(takeoverTargetChoice, { ...read(takeoverTargetChoice), [entry.botKey]: value })}
+        />
+      ) : null}
+      <Button
+        variant="outline"
+        size="sm"
+        icon="download"
+        tooltip={`Run ${entry.botName} on ${target.machine} and pause it elsewhere`}
+        disabled={Boolean(busy)}
+        onPress={() => void takeoverBackupAction(entry, target)}
+      >
+        {busy === `takeover:${entry.botKey}`
+          ? 'Taking over…'
+          : targets.length > 1
+            ? 'Take over'
+            : `Take over on ${target.here ? 'this machine' : target.machine}`}
+      </Button>
+    </Row>
+  )
+}
+
+function InstalledBotDetail({ ib, data, busy }: { ib: InstalledBot; data: PacksSnapshot; busy: string | null }) {
+  const template = data.bots.find((b) => b.slug === ib.syncedBotSlug)
+  const entry = backupFor(data, ib)
+  const chosenSlug = read(installedSyncTemplate)[ib.id] ?? data.bots[0]?.slug
+  const chosen = template ?? data.bots.find((b) => b.slug === chosenSlug)
+  return (
+    <DetailBox>
+      <Text muted size="xs">
+        {joinParts([
+          `Agent ${ib.agent}`,
+          ib.linkedRepoPath,
+          entry ? `backed up ${formatSyncTime(entry.takenAt)}` : '',
+          entry && isStandby(entry) ? `standby, owner ${entry.ownerName}` : ''
+        ])}
+      </Text>
+      {!template && data.bots.length > 0 ? (
+        <Select
+          label="Sync from template"
+          value={chosen?.slug}
+          disabled={Boolean(busy)}
+          options={data.bots.map((b) => ({ value: b.slug, label: b.name }))}
+          onChange={(value) => set(installedSyncTemplate, { ...read(installedSyncTemplate), [ib.id]: value })}
+        />
+      ) : null}
+      <Row gap="xs" wrap>
+        <Button
+          variant="outline"
+          size="sm"
+          icon="open-external"
+          disabled={Boolean(busy)}
+          onPress={() => void openWorkerThreadAction({ workspaceId: `folder:${ib.folderPath}`, botName: ib.name })}
+        >
+          Open
+        </Button>
+        {chosen ? (
+          <Button
+            variant="outline"
+            size="sm"
+            icon="refresh"
+            tooltip={`Re-apply the ${chosen.name} template's SOUL.md, skills and settings`}
+            disabled={Boolean(busy)}
+            onPress={() => void syncBotFromPack(chosen, ib.folder)}
+          >
+            {busy === `bot-sync:${chosen.slug}` ? 'Syncing…' : `Sync from ${chosen.name}`}
+          </Button>
+        ) : null}
+      </Row>
+      {entry ? <TakeoverPicker entry={entry} busy={busy} /> : null}
+    </DetailBox>
+  )
+}
+
+function installedBotRow(ib: InstalledBot, data: PacksSnapshot): ListRow {
+  const template = data.bots.find((b) => b.slug === ib.syncedBotSlug)
+  const entry = backupFor(data, ib)
+  const project = ib.linkedProject ?? ib.syncedProject
+  return {
+    title: ib.name,
+    description: joinParts([
+      isStandby(entry) ? 'Standby' : '',
+      template?.name ?? (ib.syncedBotSlug ? ib.syncedBotSlug : 'not from a pack'),
+      project && project !== ib.name ? project : '',
+      ib.linkedHost
+    ]),
+    icon: isStandby(entry) ? 'pause' : 'bot'
+  }
+}
+
+function TemplateDetail({
+  bot,
+  busy,
+  projectName,
+  hasUpstream
+}: {
+  bot: PackBotSummary
+  busy: string | null
+  projectName?: string
+  hasUpstream: boolean
+}) {
+  return (
+    <DetailBox>
+      {bot.description ? <Text size="sm">{bot.description}</Text> : null}
+      <Text muted size="xs">
+        {joinParts([
+          agentModelLine(bot),
+          plural(bot.skills.length, 'skill'),
+          bot.automations.length > 0 ? plural(bot.automations.length, 'automation') : '',
+          `pack ${bot.packSlug}`,
+          bot.pinned ? 'kept mine' : '',
+          bot.hasLocalChanges ? 'pending sync' : ''
+        ])}
+      </Text>
+      <Row gap="xs" wrap>
+        <Button variant="solid" size="sm" icon="bot" disabled={Boolean(busy)} onPress={() => openNewProjectBot(bot.slug)}>
+          {`Create ${bot.name} for ${projectName || 'this project'}`}
+        </Button>
+        <Button variant="outline" size="sm" icon="edit" disabled={Boolean(busy)} onPress={() => openEditBot(bot)}>
+          Edit
+        </Button>
+        <Button variant="ghost" size="sm" icon="copy" disabled={Boolean(busy)} onPress={() => openDuplicateBot(bot)}>
+          Duplicate
+        </Button>
+        {hasUpstream ? (
+          <Button
+            variant="ghost"
+            size="sm"
+            icon="flag"
+            tooltip="Skip this template when merging upstream updates"
+            disabled={Boolean(busy)}
+            onPress={() => void toggleItemPin(bot.packSlug, 'bot', bot.slug, !bot.pinned)}
+          >
+            {bot.pinned ? 'Accept upstream' : 'Keep mine'}
+          </Button>
+        ) : null}
+      </Row>
+    </DetailBox>
+  )
+}
+
+function BotBackupsSection({ backups, busy }: { backups: BotBackupsState; busy: string | null }) {
+  if (!backups.enabled) {
+    return (
+      <Text muted size="xs">
+        Pair another Orca machine (Settings → Environments) to back up bots and take them over there.
+      </Text>
+    )
+  }
+  const peerLine = backups.peers
+    .map((p) => (p.status === 'ok' ? `${p.name} ✓` : `${p.name}: ${p.detail ?? p.status}`))
+    .join(' · ')
+  return (
+    <Collapsible
+      title={`Bot backups & takeover (${backups.entries.length})`}
+      description={backups.lastCycleAt ? `Last backup ${formatSyncTime(backups.lastCycleAt)}` : undefined}
+      defaultOpen={false}
+    >
+      <Stack gap="sm">
+        <Text muted size="xs">
+          {joinParts([`This machine: ${backups.hostName}`, peerLine ? `Peers: ${peerLine}` : 'No peers yet'])}
+        </Text>
+        {backups.entries.length === 0 ? (
+          <Text muted size="xs">
+            No backups yet. Bots made from packs are backed up on the next sync.
+          </Text>
+        ) : (
+          backups.entries.map((entry) => (
+            <Stack key={entry.botKey} gap="xs">
+              <Row gap="xs" align="center" wrap>
+                <Text size="sm" weight="medium">
+                  {entry.botName}
+                </Text>
+                <Badge tone={entry.role === 'primary' ? 'success' : 'warning'}>
+                  {entry.role === 'primary' ? 'Active here' : `Standby · ${entry.ownerName}`}
+                </Badge>
+              </Row>
+              <Text muted size="xs">
+                {joinParts([entry.project, `backed up ${formatSyncTime(entry.takenAt)}`, plural(entry.openItems, 'open item')])}
+              </Text>
+              <TakeoverPicker entry={entry} busy={busy} />
+            </Stack>
+          ))
+        )}
+        <Row>
+          <Button
+            variant="ghost"
+            size="sm"
+            icon="refresh"
+            disabled={Boolean(busy) || backups.running}
+            onPress={() => void syncBackupsNowAction()}
+          >
+            {backups.running ? 'Backing up…' : 'Back up now'}
+          </Button>
+        </Row>
+      </Stack>
+    </Collapsible>
+  )
+}
+
+function BotsTab({
   data,
-  busy
+  busy,
+  saving,
+  projectDraft,
+  templateDraft
 }: {
   data: PacksSnapshot
   busy: string | null
+  saving: boolean
+  projectDraft: ProjectBotDraft | null
+  templateDraft: BotEditorDraft | null
 }) {
-  const ob = data.packBotOnboarding
-  if (ob.installed || ob.dismissed) return null
-  const isStarting = busy === 'setup-pack-bot'
+  const packBotId = data.packBotOnboarding.installedBot?.id
+  const installed = data.installedBots.filter((ib) => ib.id !== packBotId)
+  const packBySlug = new Map(data.packs.map((p) => [p.slug, p]))
+  const noPacks = data.packs.length === 0
 
   return (
-    <Card
-      title="Do you want to set up Pack Bot?"
-      description='Pack Bot sets up and verifies per-project pack bot templates when you ask (e.g. "Captain for my-repo").'
-    >
-      <Stack gap="sm">
-        {ob.pending ? (
-          <Callout tone="warning" title="One confirmation in Orca left" icon="bot">
-            <Stack gap="xs">
-              <Text size="xs">
-                Click <Code>New bot</Code> in Orca&apos;s left Bots sidebar, enter{' '}
-                <Code>Pack Bot</Code> (or keep any name), and press <Code>Create</Code>. Agent
-                Packs will apply the Pack Bot template automatically and wake it to greet you.
-              </Text>
-              <Row gap="xs" wrap>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  icon="close"
-                  disabled={Boolean(busy)}
-                  onPress={() => void cancelPendingCaptainAction()}
-                >
-                  Cancel
-                </Button>
-              </Row>
-            </Stack>
-          </Callout>
+    <Stack gap="md">
+      <PackBotStatus data={data} busy={busy} />
+      <PendingBotCallout data={data} busy={busy} />
+
+      {projectDraft ? (
+        <ProjectBotWizard draft={projectDraft} data={data} saving={saving} />
+      ) : templateDraft ? null : (
+        <Row>
+          <Button
+            variant="solid"
+            size="sm"
+            icon="bot"
+            disabled={noPacks || saving || data.bots.length === 0}
+            onPress={() => openNewProjectBot()}
+          >
+            New bot for a project
+          </Button>
+        </Row>
+      )}
+      {templateDraft ? <BotEditor draft={templateDraft} data={data} saving={saving} /> : null}
+
+      <Stack gap="xs">
+        <Text size="sm" weight="semibold">
+          {`Your bots (${installed.length})`}
+        </Text>
+        {installed.length === 0 ? (
+          <Text muted size="xs">
+            No project bots yet. Press New bot for a project.
+          </Text>
         ) : (
-          <Row gap="xs" wrap>
-            <Button
-              variant="solid"
-              icon="bot"
-              disabled={Boolean(busy)}
-              onPress={() => void startPackBotSetupAction()}
-            >
-              {isStarting ? 'Preparing Pack Bot…' : 'Set up Pack Bot'}
-            </Button>
-            <Button
-              variant="ghost"
-              disabled={Boolean(busy)}
-              onPress={() => void dismissPackBotOnboardingAction(true)}
-            >
-              Not now
-            </Button>
-          </Row>
+          <ExpandableList
+            label="Your bots"
+            items={installed}
+            keyOf={(ib) => ib.id}
+            selectedKey={read(expandedInstalledBot)}
+            onToggle={(key) => toggleKey(expandedInstalledBot, key)}
+            row={(ib) => installedBotRow(ib, data)}
+            detail={(ib) => <InstalledBotDetail ib={ib} data={data} busy={busy} />}
+          />
         )}
       </Stack>
-    </Card>
+
+      <Collapsible title={`Templates (${data.bots.length})`} description="Bot blueprints from your packs">
+        <Stack gap="sm">
+          {data.bots.length === 0 ? (
+            <Text muted size="xs">
+              No templates. Add bots/&lt;slug&gt;/bot.md to a pack.
+            </Text>
+          ) : (
+            <ExpandableList
+              label="Bot templates"
+              items={data.bots}
+              keyOf={(b) => `${b.packSlug}:${b.slug}`}
+              selectedKey={read(expandedTemplate)}
+              onToggle={(key) => toggleKey(expandedTemplate, key)}
+              row={(b) => ({ title: b.name, description: agentModelLine(b), icon: 'bot' })}
+              detail={(b) => (
+                <TemplateDetail
+                  bot={b}
+                  busy={busy}
+                  projectName={data.activeWorkspace?.projectName}
+                  hasUpstream={Boolean(packBySlug.get(b.packSlug)?.upstreamUrl)}
+                />
+              )}
+            />
+          )}
+          <Row>
+            <Button variant="ghost" size="sm" icon="add" disabled={noPacks || saving} onPress={() => openCreateBot()}>
+              New template
+            </Button>
+          </Row>
+        </Stack>
+      </Collapsible>
+
+      <BotBackupsSection backups={data.backups} busy={busy} />
+    </Stack>
   )
 }
 
 function NewPackCreator({ draft, saving }: { draft: NewPackDraft; saving: boolean }) {
   return (
-    <Card
-      title="Create a new pack"
-      description="Scaffolds a valid pack with Pack Bot, Captain, Cody, Doug, Danny, and their skills."
-    >
+    <Card title="Create a new pack" description="Scaffolds a pack with the starter agents, bots and skills.">
       <Stack gap="sm">
         <Input
           label="Pack name"
@@ -2887,20 +3085,20 @@ function NewPackCreator({ draft, saving }: { draft: NewPackDraft; saving: boolea
           onChange={(value) => set(newPackDraft, { ...draft, name: value })}
         />
         <Input
-          label="Folder path (optional)"
-          placeholder="Leave blank for ~/Documents/agent-packs/<name>"
+          label="Folder (optional)"
+          placeholder="~/Documents/agent-packs/<name>"
           value={draft.targetDir}
           disabled={saving}
           onChange={(value) => set(newPackDraft, { ...draft, targetDir: value })}
         />
         <Checkbox
-          label="Initialize Git repository with initial commit"
+          label="Initialize a Git repository"
           checked={draft.initGit}
           disabled={saving}
           onChange={(checked) => set(newPackDraft, { ...draft, initGit: checked })}
         />
         <Checkbox
-          label="Set as primary pack"
+          label="Make it the primary pack"
           checked={draft.setPrimary}
           disabled={saving}
           onChange={(checked) => set(newPackDraft, { ...draft, setPrimary: checked })}
@@ -2908,18 +3106,14 @@ function NewPackCreator({ draft, saving }: { draft: NewPackDraft; saving: boolea
         <Row gap="xs" wrap>
           <Button
             variant="solid"
+            size="sm"
             icon="add"
             disabled={saving || !draft.name.trim()}
             onPress={() => void createNewPackAction()}
           >
             {saving ? 'Creating…' : 'Create pack'}
           </Button>
-          <Button
-            variant="ghost"
-            icon="close"
-            disabled={saving}
-            onPress={() => set(newPackDraft, null)}
-          >
+          <Button variant="ghost" size="sm" disabled={saving} onPress={() => set(newPackDraft, null)}>
             Cancel
           </Button>
         </Row>
@@ -2928,840 +3122,441 @@ function NewPackCreator({ draft, saving }: { draft: NewPackDraft; saving: boolea
   )
 }
 
+function AddPackForm({ busy, saving }: { busy: string | null; saving: boolean }) {
+  const adding = busy === 'add-pack'
+  return (
+    <Card title="Add a pack" description="Git URL (HTTPS or SSH) or a local folder.">
+      <Stack gap="sm">
+        <Input
+          label="Git URL or folder"
+          labelHidden
+          placeholder="https://github.com/org/agent-pack.git"
+          value={read(newPackUrl)}
+          disabled={adding}
+          onChange={(value) => set(newPackUrl, value)}
+          onSubmit={() => void addPackSource()}
+        />
+        <Row gap="xs" wrap>
+          <Button
+            variant="solid"
+            size="sm"
+            icon="add"
+            disabled={adding || !read(newPackUrl).trim()}
+            onPress={() => void addPackSource()}
+          >
+            {adding ? 'Adding…' : 'Add & sync'}
+          </Button>
+          <Button variant="ghost" size="sm" disabled={adding} onPress={() => set(showAddPack, false)}>
+            Cancel
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            icon="folder"
+            disabled={Boolean(busy) || saving}
+            onPress={() => {
+              set(showAddPack, false)
+              openCreateNewPack()
+            }}
+          >
+            Create new
+          </Button>
+        </Row>
+      </Stack>
+    </Card>
+  )
+}
+
+function packSourceLabel(pack: PackSummary): string {
+  if (pack.sourceKind === 'starter') return 'Bundled starter pack'
+  return pack.url
+}
+
+function UpstreamSection({ pack, busy }: { pack: PackSummary; busy: string | null }) {
+  const updates = pack.upstreamUpdates ?? []
+  const actionable = updates.filter((u) => !u.pinned)
+  const conflicts = actionable.filter((u) => u.hasConflict)
+  return (
+    <Stack gap="xs">
+      <Select
+        label="Upstream updates"
+        value={pack.updatePolicy}
+        disabled={Boolean(busy)}
+        options={UPDATE_POLICY_OPTIONS}
+        onChange={(val) => void setPackUpdatePolicy(pack.slug, val as UpstreamUpdatePolicy)}
+      />
+      {updates.length > 0 && !pack.upstreamSkipped ? (
+        <Callout
+          tone={conflicts.length > 0 ? 'danger' : 'warning'}
+          title={`${plural(updates.length, 'upstream change')}`}
+          icon="download"
+        >
+          <Stack gap="xs">
+            <Text size="xs">
+              {joinParts([
+                `${actionable.length} to merge`,
+                updates.length - actionable.length > 0 ? `${updates.length - actionable.length} kept mine` : '',
+                conflicts.length > 0 ? plural(conflicts.length, 'conflict') : ''
+              ])}
+            </Text>
+            <Row gap="xs" wrap>
+              <Button variant="solid" size="sm" icon="check" disabled={Boolean(busy)} onPress={() => void acceptUpstreamAction(pack.slug)}>
+                {busy === `accept:${pack.slug}` ? 'Merging…' : 'Accept'}
+              </Button>
+              <Button variant="outline" size="sm" disabled={Boolean(busy)} onPress={() => void skipUpstreamAction(pack.slug)}>
+                {busy === `skip:${pack.slug}` ? 'Skipping…' : 'Skip'}
+              </Button>
+            </Row>
+            <Collapsible title={`Changed files (${updates.length})`}>
+              <Stack gap="sm">
+                {updates.map((u) => (
+                  <Stack key={u.path} gap="xs">
+                    <Text size="xs" weight="medium">
+                      {joinParts([u.path, u.status, u.pinned ? 'kept mine' : '', u.hasConflict ? 'conflict' : ''])}
+                    </Text>
+                    {u.diff ? <Code block>{u.diff}</Code> : null}
+                    {u.hasConflict && !u.pinned ? (
+                      <Row gap="xs" wrap>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={Boolean(busy)}
+                          onPress={() =>
+                            void acceptUpstreamAction(pack.slug, { paths: [u.path], conflictResolution: 'keep-mine' })
+                          }
+                        >
+                          Keep mine
+                        </Button>
+                        <Button
+                          variant="solid"
+                          tone="danger"
+                          size="sm"
+                          disabled={Boolean(busy)}
+                          onPress={() =>
+                            void acceptUpstreamAction(pack.slug, { paths: [u.path], conflictResolution: 'use-upstream' })
+                          }
+                        >
+                          Use upstream
+                        </Button>
+                      </Row>
+                    ) : null}
+                  </Stack>
+                ))}
+              </Stack>
+            </Collapsible>
+          </Stack>
+        </Callout>
+      ) : pack.upstreamSkipped && updates.length > 0 ? (
+        <Row gap="xs" align="center" wrap>
+          <Text muted size="xs">
+            {`Skipped ${plural(updates.length, 'upstream change')}.`}
+          </Text>
+          <Button variant="ghost" size="sm" disabled={Boolean(busy)} onPress={() => void acceptUpstreamAction(pack.slug)}>
+            Accept anyway
+          </Button>
+        </Row>
+      ) : null}
+    </Stack>
+  )
+}
+
+function PackCard({
+  pack,
+  data,
+  busy,
+  saving
+}: {
+  pack: PackSummary
+  data: PacksSnapshot
+  busy: string | null
+  saving: boolean
+}) {
+  const confirming = read(confirmRemovePack) === pack.slug
+  const statusTone = pack.status === 'ready' ? 'success' : pack.status === 'error' ? 'danger' : 'warning'
+  return (
+    <Card title={pack.slug} description={packSourceLabel(pack)}>
+      <Stack gap="sm">
+        <Row gap="xs" align="center" wrap>
+          <Badge tone={statusTone}>{pack.status === 'ready' ? 'Synced' : pack.status}</Badge>
+          {pack.isPrimary && data.packs.length > 1 ? <Badge tone="accent">Primary</Badge> : null}
+          {pack.pendingSyncCount > 0 ? <Badge tone="warning">{pack.pendingSyncCount} unpushed</Badge> : null}
+          <Text muted size="xs">
+            {pack.commitSha ? `${pack.commitSha} · ` : ''}
+            {pack.lastSyncedAt ? <RelativeTime at={pack.lastSyncedAt} muted /> : 'never synced'}
+          </Text>
+        </Row>
+        <Text muted size="xs">
+          {joinParts([plural(pack.agentCount, 'agent'), plural(pack.botCount, 'bot'), plural(pack.skillCount, 'skill')])}
+        </Text>
+
+        {pack.error ? (
+          <Callout tone="danger" title="Sync failed" icon="error">
+            <Text size="xs">{pack.error}</Text>
+          </Callout>
+        ) : null}
+        {[
+          ...(pack.validationWarnings ?? []),
+          ...(pack.recoveryNote ? [pack.recoveryNote] : []),
+          ...(pack.upstreamError ? [`Upstream check: ${pack.upstreamError}`] : [])
+        ].map((w) => (
+          <Text key={w} tone="warning" size="xs">
+            {w}
+          </Text>
+        ))}
+
+        {pack.pendingSyncCount > 0 ? (
+          <Callout tone="warning" title="Edits not pushed yet" icon="upload">
+            <Stack gap="xs">
+              <Text size="xs">
+                {(pack.pendingSyncItems ?? []).join(', ') || plural(pack.pendingSyncCount, 'edit')} will retry on the next
+                sync.
+              </Text>
+              <Row>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  icon="refresh"
+                  disabled={Boolean(busy)}
+                  onPress={() => void retryPendingSyncAction(pack.slug)}
+                >
+                  {busy === `retry:${pack.slug}` ? 'Retrying…' : 'Retry now'}
+                </Button>
+              </Row>
+            </Stack>
+          </Callout>
+        ) : null}
+
+        {!pack.canPush && !pack.upstreamUrl && pack.sourceKind === 'git' ? (
+          <Row gap="xs" align="center" wrap>
+            <Text muted size="xs">
+              Read-only. Copy it to your account to edit it.
+            </Text>
+            <Button variant="outline" size="sm" icon="branch" disabled={Boolean(busy)} onPress={() => void makePackMineAction(pack)}>
+              {busy === `mine:${pack.slug}` ? 'Copying…' : 'Make it mine'}
+            </Button>
+          </Row>
+        ) : null}
+
+        {pack.upstreamUrl ? <UpstreamSection pack={pack} busy={busy} /> : null}
+
+        {confirming ? (
+          <Row gap="xs" align="center" wrap>
+            <Text size="xs">{`Remove ${pack.slug}?`}</Text>
+            <Button
+              variant="solid"
+              tone="danger"
+              size="sm"
+              disabled={Boolean(busy)}
+              onPress={() => {
+                set(confirmRemovePack, null)
+                void removePackSource(pack.url, pack.slug)
+              }}
+            >
+              Remove
+            </Button>
+            <Button variant="ghost" size="sm" onPress={() => set(confirmRemovePack, null)}>
+              Keep
+            </Button>
+          </Row>
+        ) : (
+          <Row gap="xs" wrap>
+            <Button
+              variant="outline"
+              size="sm"
+              icon="refresh"
+              disabled={data.syncing || Boolean(busy)}
+              onPress={() => void syncPacks()}
+            >
+              {busy === 'sync' ? 'Syncing…' : 'Sync'}
+            </Button>
+            {!pack.isPrimary ? (
+              <Button
+                variant="ghost"
+                size="sm"
+                icon="star"
+                disabled={Boolean(busy)}
+                onPress={() => void setPrimaryPackAction(pack.url, pack.slug)}
+              >
+                Make primary
+              </Button>
+            ) : null}
+            {pack.canPush ? (
+              <Button
+                variant="ghost"
+                size="sm"
+                icon="add"
+                disabled={Boolean(busy) || saving}
+                onPress={() => openCreateSkill(pack.slug)}
+              >
+                New skill
+              </Button>
+            ) : null}
+            <Button
+              variant="ghost"
+              tone="danger"
+              size="sm"
+              icon="delete"
+              disabled={Boolean(busy)}
+              onPress={() => set(confirmRemovePack, pack.slug)}
+            >
+              {busy === `rm:${pack.slug}` ? 'Removing…' : 'Remove'}
+            </Button>
+          </Row>
+        )}
+      </Stack>
+    </Card>
+  )
+}
+
+function PacksTab({
+  data,
+  busy,
+  saving,
+  skillDraft,
+  packDraft
+}: {
+  data: PacksSnapshot
+  busy: string | null
+  saving: boolean
+  skillDraft: SkillEditorDraft | null
+  packDraft: NewPackDraft | null
+}) {
+  const adding = read(showAddPack)
+  return (
+    <Stack gap="md">
+      {skillDraft ? <SkillEditor draft={skillDraft} saving={saving} /> : null}
+      {packDraft ? <NewPackCreator draft={packDraft} saving={saving} /> : null}
+      {adding ? (
+        <AddPackForm busy={busy} saving={saving} />
+      ) : (
+        <Row justify="between" align="center">
+          <Text muted size="xs">
+            {data.packs.length > 1 ? 'Primary pack wins name clashes.' : plural(data.packs.length, 'pack')}
+          </Text>
+          <Button variant="outline" size="sm" icon="add" disabled={Boolean(busy)} onPress={() => set(showAddPack, true)}>
+            Add pack
+          </Button>
+        </Row>
+      )}
+      {data.agentCollisions.length > 0 && data.packs.length > 1 ? (
+        <Text muted size="xs">
+          Overrides: {data.agentCollisions.map((c) => `${c.slug} from ${c.winnerPack}`).join(', ')}.
+        </Text>
+      ) : null}
+      {data.packs.length === 0 ? (
+        <Stack gap="sm">
+          <EmptyState title="No packs connected" description="Add a Git URL or folder, or restore the starter pack." icon="package" />
+          <Row gap="xs" wrap>
+            <Button
+              variant="solid"
+              size="sm"
+              icon="package"
+              disabled={Boolean(busy)}
+              onPress={() => void restoreStarterPackAction()}
+            >
+              Restore starter pack
+            </Button>
+            <Button variant="outline" size="sm" icon="folder" disabled={Boolean(busy)} onPress={() => openCreateNewPack()}>
+              Create a new pack
+            </Button>
+          </Row>
+        </Stack>
+      ) : (
+        <Stack gap="sm">
+          {data.packs.map((pack) => (
+            <PackCard key={pack.slug} pack={pack} data={data} busy={busy} saving={saving} />
+          ))}
+        </Stack>
+      )}
+    </Stack>
+  )
+}
+
+const TAB_VALUES = ['fleet', 'agents', 'bots', 'packs'] as const
+
 export default function Panel() {
   const data = read(snapshot)
   const fleet = read(fleetState)
   const isLoading = read(loading)
   const tab = read(activeTab)
-  const query = read(filterText).trim().toLowerCase()
   const activeNotice = read(notice)
   const currentBusy = read(busyAction)
   const draft = read(editorDraft)
-  const bDraft = read(botEditorDraft)
-  const projectDraft = read(projectBotDraft)
-  const sDraft = read(skillEditorDraft)
-  const pDraft = read(newPackDraft)
   const isSaving = read(savingEditor)
-  const packBySlug = new Map(data.packs.map((p) => [p.slug, p]))
-
-  const syncErrors = data.packs.filter((p) => p.status === 'error' && p.error)
-  const filteredAgents = query
-    ? data.agents.filter(
-        (a) =>
-          a.name.toLowerCase().includes(query) ||
-          a.slug.toLowerCase().includes(query) ||
-          a.harness.toLowerCase().includes(query) ||
-          (a.model ?? '').toLowerCase().includes(query) ||
-          a.description.toLowerCase().includes(query)
-      )
-    : data.agents
+  const failedPacks = data.packs.filter((p) => p.status === 'error')
+  const refreshing = tab === 'fleet' ? currentBusy === 'fleet-refresh' : data.syncing || currentBusy === 'sync'
 
   return (
-    <Stack gap="md">
+    <Stack gap="sm">
       <Row justify="between" align="center">
-        <Heading level={1}>Agent Packs</Heading>
-        <Row gap="xs" align="center">
-          {tab !== 'fleet' ? (
-            <Button
-              variant="outline"
-              size="sm"
-              icon="add"
-              disabled={data.packs.length === 0 || isSaving}
-              onPress={() => (tab === 'bots' ? openNewProjectBot() : openCreateAgent())}
-            >
-              {tab === 'bots' ? 'New bot' : 'New'}
-            </Button>
-          ) : null}
-          <IconButton
-            icon="refresh"
-            label={tab === 'fleet' ? 'Refresh fleet' : 'Sync packs'}
-            disabled={tab === 'fleet' ? currentBusy === 'fleet-refresh' : data.syncing}
-            onPress={() => void (tab === 'fleet' ? refreshFleet() : syncPacks())}
-          />
-        </Row>
+        <Heading level={2}>Agent Packs</Heading>
+        <IconButton
+          icon="refresh"
+          label={tab === 'fleet' ? 'Refresh fleet' : 'Sync packs'}
+          variant="ghost"
+          size="sm"
+          disabled={refreshing}
+          onPress={() => void (tab === 'fleet' ? refreshFleet() : syncPacks())}
+        />
       </Row>
 
       {fleet.summaryPopoverOpen ? <FleetSummaryPopover fleet={fleet} /> : null}
-
       {!isLoading ? <PackBotOnboardingCard data={data} busy={currentBusy} /> : null}
 
       {activeNotice ? (
-        <Callout
-          tone={activeNotice.tone}
-          title={activeNotice.title ?? (activeNotice.tone === 'danger' ? 'Error' : 'Status')}
-        >
-          <Text size="sm">{activeNotice.text}</Text>
+        <Callout tone={activeNotice.tone} title={activeNotice.title ?? (activeNotice.tone === 'danger' ? 'Error' : 'Status')}>
+          <Stack gap="xs">
+            <Text size="xs">{activeNotice.text}</Text>
+            <Row>
+              <Button variant="ghost" size="sm" onPress={() => set(notice, null)}>
+                Dismiss
+              </Button>
+            </Row>
+          </Stack>
         </Callout>
       ) : null}
 
-      {syncErrors.map((pack) => (
-        <Callout key={pack.slug} tone="danger" title={`Sync error: ${pack.slug}`} icon="error">
-          <Text size="xs">{pack.error}</Text>
+      {failedPacks.length > 0 && tab !== 'packs' ? (
+        <Callout tone="danger" title={`${plural(failedPacks.length, 'pack')} failed to sync`} icon="error">
+          <Row>
+            <Button variant="ghost" size="sm" onPress={() => set(activeTab, 'packs')}>
+              View packs
+            </Button>
+          </Row>
         </Callout>
-      ))}
+      ) : null}
 
       {isLoading ? (
-        <Row gap="xs" align="center">
-          <Spinner label="Loading packs" />
-          <Text muted size="sm">
-            Loading configured packs…
-          </Text>
-        </Row>
+        <Spinner label="Loading packs" />
       ) : (
         <Tabs
           label="Agent Packs views"
           value={tab}
-          onChange={(next) =>
-            set(
-              activeTab,
-              next === 'agents'
-                ? 'agents'
-                : next === 'bots'
-                  ? 'bots'
-                  : next === 'packs'
-                    ? 'packs'
-                    : 'fleet'
-            )
-          }
+          onChange={(next) => set(activeTab, TAB_VALUES.find((v) => v === next) ?? 'fleet')}
         >
-          <Tab value="fleet" label="Fleet" icon="activity">
+          <Tab value="fleet" label="Fleet">
             <FleetTab fleet={fleet} busy={currentBusy} />
           </Tab>
-
-          <Tab value="agents" label={`Agents (${data.agents.length})`} icon="agent">
-            <Stack gap="md">
-              {draft ? (
-                <AgentEditor draft={draft} data={data} saving={isSaving} />
-              ) : data.packs.length === 0 ? (
-                <EmptyState
-                  title="No packs configured"
-                  description="Switch to the Packs tab to add a Git URL, add a local folder, create a new pack, or restore the Starter Pack."
-                  icon="package"
-                />
-              ) : (
-                <Stack gap="sm">
-                  <Input
-                    label="Filter agents"
-                    labelHidden
-                    type="search"
-                    placeholder="Filter agents by name, harness, or model…"
-                    value={read(filterText)}
-                    onChange={(value) => set(filterText, value)}
-                  />
-
-                  <Textarea
-                    label="Optional first prompt"
-                    placeholder="Optional initial prompt when clicking Run <agent> here…"
-                    rows={2}
-                    value={read(launchPrompt)}
-                    onChange={(value) => set(launchPrompt, value)}
-                  />
-
-                  {filteredAgents.length === 0 ? (
-                    <EmptyState
-                      title="No matching agents"
-                      description="Try another filter, sync your packs, or click New to create an agent."
-                      icon="search"
-                    />
-                  ) : (
-                    <Stack gap="sm">
-                      {filteredAgents.map((agent) => (
-                        <AgentCard
-                          key={`${agent.packSlug}:${agent.slug}`}
-                          agent={agent}
-                          busy={currentBusy}
-                          hasWorkspace={Boolean(data.activeWorkspace)}
-                          hasUpstream={Boolean(packBySlug.get(agent.packSlug)?.upstreamUrl)}
-                        />
-                      ))}
-                    </Stack>
-                  )}
-
-                  <Text muted size="xs">
-                    Orchestration:{' '}
-                    <Code>
-                      orca orchestration worker-start --worktree new-child --keep-open --name doug-task --agent claude --spec "..."
-                    </Code>
-                  </Text>
-
-                  {(data.workspaceRecords ?? []).length > 0 ? (
-                    <Collapsible title={`Recent provisioned workspaces (${(data.workspaceRecords ?? []).length})`}>
-                      <Stack gap="xs">
-                        {(data.workspaceRecords ?? []).slice(0, 12).map((rec) => (
-                          <Card
-                            key={`${rec.workspacePath}:${rec.updatedAt}`}
-                            title={`${rec.workspaceName} (${rec.agentName})`}
-                            description={rec.workspacePath}
-                          >
-                            <Stack gap="xs">
-                              <Row gap="xs" wrap>
-                                <Badge tone="accent">{rec.harness}</Badge>
-                                <Badge tone="neutral">{rec.mode}</Badge>
-                                <Badge tone="neutral">{rec.host}</Badge>
-                                {rec.observedModel || rec.requestedModel ? (
-                                  <Badge tone="neutral">{rec.observedModel || rec.requestedModel}</Badge>
-                                ) : null}
-                                {rec.observedEffort || rec.requestedEffort ? (
-                                  <Badge tone="warning">{rec.observedEffort || rec.requestedEffort}</Badge>
-                                ) : null}
-                                <Badge tone="neutral">{rec.skills.length} skills</Badge>
-                              </Row>
-                              <KeyValue
-                                label="Applied pack record"
-                                items={[
-                                  {
-                                    label: 'Model / Effort',
-                                    value: `${rec.observedModel ?? rec.requestedModel ?? 'default'} / ${rec.observedEffort ?? rec.requestedEffort ?? 'default'}${rec.observedSource ? ` (${rec.observedSource})` : ''}`,
-                                    code: true
-                                  },
-                                  {
-                                    label: 'Instructions',
-                                    value: rec.instructionsFile ?? 'none',
-                                    code: true
-                                  },
-                                  {
-                                    label: 'Skills',
-                                    value: rec.skills.length > 0 ? rec.skills.join(', ') : 'none'
-                                  },
-                                  {
-                                    label: 'Env vars',
-                                    value:
-                                      rec.envVarsConfigured.length > 0
-                                        ? rec.envVarsConfigured.join(', ')
-                                        : 'See .orca-pack-record.json'
-                                  }
-                                ]}
-                              />
-                            </Stack>
-                          </Card>
-                        ))}
-                      </Stack>
-                    </Collapsible>
-                  ) : null}
-                </Stack>
-              )}
-            </Stack>
+          <Tab value="agents" label="Agents">
+            {draft ? <AgentEditor draft={draft} data={data} saving={isSaving} /> : <AgentsTab data={data} busy={currentBusy} />}
           </Tab>
-
-          <Tab value="bots" label={`Bots (${data.bots.length})`} icon="bot">
-            <Stack gap="md">
-              {data.packBotOnboarding.installed && data.packBotOnboarding.installedBot ? (
-                <Card
-                  title={`Pack Bot installed (${data.packBotOnboarding.installedBot.name})`}
-                  description={
-                    data.packBotOnboarding.installedBot.linkedHost
-                      ? `Running on ${data.packBotOnboarding.installedBot.linkedHost} (paired)`
-                      : `~/.orca/bots/${data.packBotOnboarding.installedBot.folder}`
-                  }
-                >
-                  <Stack gap="xs">
-                    <Row gap="xs" wrap>
-                      <Badge tone="success">Pack Bot installed</Badge>
-                      <Badge tone="accent">{data.packBotOnboarding.installedBot.agent}</Badge>
-                    </Row>
-                    <Text size="sm">
-                      Ask {data.packBotOnboarding.installedBot.name} in Bots → Chat: “Set up{' '}
-                      {data.bots.find((bot) => bot.slug === 'captain')?.name ?? data.bots[0]?.name ?? 'a bot'} for{' '}
-                      {data.activeWorkspace?.projectName || 'my-repo'}”.
-                    </Text>
-                    {!data.packBotOnboarding.installedBot.linkedHost ? (
-                      <Row gap="xs" wrap>
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          icon="open-external"
-                          disabled={Boolean(currentBusy)}
-                          onPress={() =>
-                            void openWorkerThreadAction({
-                              workspaceId: `folder:${data.packBotOnboarding.installedBot!.folderPath}`,
-                              botName: data.packBotOnboarding.installedBot!.name
-                            })
-                          }
-                        >
-                          Open Pack Bot
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          icon="refresh"
-                          disabled={Boolean(currentBusy)}
-                          onPress={() => void startPackBotSetupAction()}
-                        >
-                          Re-sync Pack Bot
-                        </Button>
-                      </Row>
-                    ) : null}
-                  </Stack>
-                </Card>
-              ) : data.packBotOnboarding.dismissed ? (
-                <Callout tone="neutral" title="Pack Bot not set up yet" icon="bot">
-                  <Stack gap="xs">
-                    <Text size="xs">
-                      Set up Pack Bot anytime to commission and verify per-project pack bot templates
-                      from chat.
-                    </Text>
-                    <Row gap="xs">
-                      <Button
-                        variant="solid"
-                        size="sm"
-                        icon="bot"
-                        disabled={Boolean(currentBusy)}
-                        onPress={() => void startPackBotSetupAction()}
-                      >
-                        Set up Pack Bot
-                      </Button>
-                    </Row>
-                  </Stack>
-                </Callout>
-              ) : null}
-
-              <BotBackupsCard backups={data.backups} busy={currentBusy} />
-
-              {data.pendingCaptain && data.pendingCaptain.templateSlug !== 'pack-bot' ? (
-                <Callout
-                  tone="warning"
-                  title={`Waiting for new bot: ${data.pendingCaptain.botName}`}
-                  icon="bot"
-                >
-                  <Stack gap="xs">
-                    <Text size="xs">
-                      In Orca&apos;s left Bots sidebar, click New bot → Name:{' '}
-                      <Code>{data.pendingCaptain.botName}</Code>, Agent:{' '}
-                      <Code>{data.pendingCaptain.harness}</Code> → Create. Pick that exact Agent so
-                      the{' '}
-                      <Code>
-                        {data.bots.find((b) => b.slug === data.pendingCaptain!.templateSlug)?.name ??
-                          data.pendingCaptain.templateSlug}
-                      </Code>{' '}
-                      template&apos;s SOUL.md, skills, settings, and automations sync automatically
-                      with no second click.
-                    </Text>
-                    <Row gap="xs">
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        icon="close"
-                        disabled={Boolean(currentBusy)}
-                        onPress={() => void cancelPendingCaptainAction()}
-                      >
-                        Cancel watch
-                      </Button>
-                    </Row>
-                  </Stack>
-                </Callout>
-              ) : null}
-
-              {projectDraft ? (
-                <ProjectBotWizard draft={projectDraft} data={data} saving={isSaving} />
-              ) : bDraft ? (
-                <BotEditor draft={bDraft} data={data} saving={isSaving} />
-              ) : (
-                <Stack gap="md">
-                  <Row gap="xs" wrap>
-                    <Button
-                      variant="solid"
-                      size="sm"
-                      icon="bot"
-                      disabled={data.packs.length === 0 || isSaving}
-                      onPress={() => openNewProjectBot()}
-                    >
-                      New bot for a project
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      icon="add"
-                      disabled={data.packs.length === 0 || isSaving}
-                      onPress={() => openCreateBot()}
-                    >
-                      New template
-                    </Button>
-                  </Row>
-
-                  {data.bots.length === 0 ? (
-                    <EmptyState
-                      title="No pack bots yet"
-                      description="Add bots/<slug>/bot.md to a pack or click New template above."
-                      icon="bot"
-                    />
-                  ) : (
-                    <Stack gap="sm">
-                      {data.bots.map((bot) => (
-                        <BotCard
-                          key={`${bot.packSlug}:${bot.slug}`}
-                          bot={bot}
-                          busy={currentBusy}
-                          projectName={data.activeWorkspace?.projectName}
-                          hasUpstream={Boolean(packBySlug.get(bot.packSlug)?.upstreamUrl)}
-                        />
-                      ))}
-                    </Stack>
-                  )}
-
-                  <Separator />
-
-                  <Collapsible
-                    title={`Installed Orca bots (${data.installedBots.length})`}
-                    defaultOpen={data.installedBots.length > 0}
-                  >
-                    {data.installedBots.length === 0 ? (
-                      <Text muted size="xs">
-                        No bots created in Orca yet. Click New bot for a project above.
-                      </Text>
-                    ) : (
-                      <Stack gap="xs">
-                        {data.installedBots.map((ib) => (
-                          <Card key={ib.id} title={ib.name} description={`~/.orca/bots/${ib.folder}`}>
-                            <Stack gap="xs">
-                              <Row gap="xs" wrap>
-                                <Badge tone="accent">{ib.agent}</Badge>
-                                {ib.linkedProject || ib.syncedProject ? (
-                                  <Badge tone="success">
-                                    project: {ib.linkedProject ?? ib.syncedProject}
-                                    {ib.linkedHost ? ` (${ib.linkedHost})` : ''}
-                                  </Badge>
-                                ) : null}
-                                {ib.syncedBotSlug ? (
-                                  <Badge tone="neutral">pack: {ib.syncedBotSlug}</Badge>
-                                ) : null}
-                              </Row>
-                              {ib.soulPreview ? (
-                                <Text muted size="xs">
-                                  {ib.soulPreview}
-                                </Text>
-                              ) : null}
-                              {data.bots.length > 0 ? (
-                                <Row gap="xs" wrap>
-                                  {data.bots.map((packBot) => (
-                                    <Button
-                                      key={`${ib.id}:${packBot.slug}`}
-                                      variant="outline"
-                                      size="sm"
-                                      icon="refresh"
-                                      disabled={Boolean(currentBusy)}
-                                      onPress={() => void syncBotFromPack(packBot, ib.folder)}
-                                    >
-                                      Sync {packBot.name} here
-                                    </Button>
-                                  ))}
-                                </Row>
-                              ) : null}
-                            </Stack>
-                          </Card>
-                        ))}
-                      </Stack>
-                    )}
-                  </Collapsible>
-                </Stack>
-              )}
-            </Stack>
+          <Tab value="bots" label="Bots">
+            <BotsTab
+              data={data}
+              busy={currentBusy}
+              saving={isSaving}
+              projectDraft={read(projectBotDraft)}
+              templateDraft={read(botEditorDraft)}
+            />
           </Tab>
-
-          <Tab value="packs" label={`Packs (${data.packs.length})`} icon="package">
-            <Stack gap="md">
-              {sDraft ? <SkillEditor draft={sDraft} saving={isSaving} /> : null}
-              {pDraft ? <NewPackCreator draft={pDraft} saving={isSaving} /> : null}
-
-              <Card
-                title="Add pack source"
-                description="Add any Git repository URL (HTTPS or SSH, public or private via your git credentials) or a local folder path. Packs are validated on add."
-              >
-                <Stack gap="sm">
-                  <Input
-                    label="Git URL or local folder"
-                    placeholder="https://github.com/your-org/agent-pack.git or ~/my-pack"
-                    value={read(newPackUrl)}
-                    disabled={currentBusy === 'add-pack'}
-                    onChange={(value) => set(newPackUrl, value)}
-                    onSubmit={() => void addPackSource()}
-                  />
-                  <Row gap="xs" wrap>
-                    <Button
-                      variant="solid"
-                      icon="add"
-                      disabled={currentBusy === 'add-pack' || !read(newPackUrl).trim()}
-                      onPress={() => void addPackSource()}
-                    >
-                      {currentBusy === 'add-pack' ? 'Validating & adding…' : 'Add & sync'}
-                    </Button>
-                    <Button
-                      variant="outline"
-                      icon="folder"
-                      disabled={Boolean(currentBusy) || isSaving}
-                      onPress={() => openCreateNewPack()}
-                    >
-                      Create a new pack
-                    </Button>
-                  </Row>
-                </Stack>
-              </Card>
-
-              {data.packs.length > 1 ? (
-                <Text muted size="xs">
-                  Priority rule: the Primary pack wins when two packs define the same agent or bot
-                  slug, followed by list order below.
-                  {data.agentCollisions.length > 0
-                    ? ` Active overrides: ${data.agentCollisions
-                        .map((c) => `${c.slug} → ${c.winnerPack}`)
-                        .join(', ')}.`
-                    : ''}
-                </Text>
-              ) : null}
-
-              <Separator />
-
-              {data.packs.length === 0 ? (
-                <Stack gap="sm">
-                  <EmptyState
-                    title="No pack sources configured"
-                    description="Add a Git URL or local folder above, create a new pack, or restore the bundled Starter Pack."
-                    icon="package"
-                  />
-                  <Row gap="xs" wrap>
-                    <Button
-                      variant="solid"
-                      size="sm"
-                      icon="package"
-                      disabled={Boolean(currentBusy)}
-                      onPress={() => void restoreStarterPackAction()}
-                    >
-                      Restore Starter Pack
-                    </Button>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      icon="folder"
-                      disabled={Boolean(currentBusy)}
-                      onPress={() => openCreateNewPack()}
-                    >
-                      Create a new pack
-                    </Button>
-                  </Row>
-                </Stack>
-              ) : (
-                <Stack gap="sm">
-                  {data.packs.map((pack) => {
-                    const updates = pack.upstreamUpdates ?? []
-                    const actionableUpdates = updates.filter((u) => !u.pinned)
-                    const conflictingUpdates = actionableUpdates.filter((u) => u.hasConflict)
-                    const showUpdateBanner = updates.length > 0 && !pack.upstreamSkipped
-                    const sourceLabel =
-                      pack.sourceKind === 'starter'
-                        ? 'Starter pack'
-                        : pack.sourceKind === 'local'
-                          ? 'Local folder'
-                          : pack.role === 'mine'
-                            ? 'My pack'
-                            : 'Upstream template'
-
-                    return (
-                      <Card
-                        key={pack.slug}
-                        title={pack.slug}
-                        description={
-                          pack.sourceKind === 'starter'
-                            ? 'Bundled default pack (read-only)'
-                            : pack.localPath || pack.url
-                        }
-                      >
-                        <Stack gap="sm">
-                          <Row gap="xs" wrap>
-                            {pack.isPrimary ? <Badge tone="accent">Primary</Badge> : null}
-                            <Badge
-                              tone={
-                                pack.sourceKind === 'starter'
-                                  ? 'neutral'
-                                  : pack.sourceKind === 'local'
-                                    ? 'success'
-                                    : pack.role === 'mine'
-                                      ? 'accent'
-                                      : 'warning'
-                              }
-                            >
-                              {sourceLabel}
-                            </Badge>
-                            <Badge
-                              tone={
-                                pack.status === 'ready'
-                                  ? 'success'
-                                  : pack.status === 'error'
-                                    ? 'danger'
-                                    : 'warning'
-                              }
-                            >
-                              {pack.status}
-                            </Badge>
-                            {pack.commitSha ? <Badge tone="neutral">{pack.commitSha}</Badge> : null}
-                            <Badge tone="neutral">{pack.agentCount} agents</Badge>
-                            <Badge tone="neutral">{pack.botCount} bots</Badge>
-                            <Badge tone="neutral">{pack.skillCount} skills</Badge>
-                            {pack.pendingSyncCount > 0 ? (
-                              <Badge tone="warning">{pack.pendingSyncCount} pending sync</Badge>
-                            ) : null}
-                          </Row>
-
-                          <Text muted size="xs">
-                            Synced {formatSyncTime(pack.lastSyncedAt)}
-                            {pack.commitSha ? ` · commit ${pack.commitSha}` : ''}
-                            {pack.commitSubject ? ` — ${pack.commitSubject}` : ''}
-                          </Text>
-
-                          {pack.error ? (
-                            <Text tone="danger" size="xs">
-                              {pack.error}
-                            </Text>
-                          ) : null}
-                          {pack.validationWarnings && pack.validationWarnings.length > 0 ? (
-                            <Text tone="warning" size="xs">
-                              Validation warning: {pack.validationWarnings.join(' ')}
-                            </Text>
-                          ) : null}
-                          {pack.recoveryNote ? (
-                            <Text tone="warning" size="xs">
-                              {pack.recoveryNote}
-                            </Text>
-                          ) : null}
-                          {pack.upstreamError ? (
-                            <Text tone="warning" size="xs">
-                              Upstream check: {pack.upstreamError}
-                            </Text>
-                          ) : null}
-
-                          {pack.pendingSyncCount > 0 ? (
-                            <Callout
-                              tone="warning"
-                              title={`${pack.pendingSyncCount} edit(s) pending sync`}
-                              icon="upload"
-                            >
-                              <Stack gap="xs">
-                                <Text size="xs">
-                                  Queued locally while offline/unpushable:{' '}
-                                  {(pack.pendingSyncItems ?? []).join(', ')}. Retries automatically on
-                                  next sync or launch.
-                                </Text>
-                                <Row gap="xs">
-                                  <Button
-                                    variant="outline"
-                                    size="sm"
-                                    icon="refresh"
-                                    disabled={Boolean(currentBusy)}
-                                    onPress={() => void retryPendingSyncAction(pack.slug)}
-                                  >
-                                    {currentBusy === `retry:${pack.slug}` ? 'Retrying…' : 'Retry sync now'}
-                                  </Button>
-                                </Row>
-                              </Stack>
-                            </Callout>
-                          ) : null}
-
-                          {!pack.canPush && !pack.upstreamUrl && pack.sourceKind === 'git' ? (
-                            <Callout
-                              tone="warning"
-                              title="Read-only template pack"
-                              icon="branch"
-                            >
-                              <Stack gap="xs">
-                                <Text size="xs">
-                                  Create a private copy under your GitHub account so edits sync across
-                                  all your devices and you can opt into upstream updates.
-                                </Text>
-                                <Row gap="xs">
-                                  <Button
-                                    variant="solid"
-                                    size="sm"
-                                    icon="branch"
-                                    disabled={Boolean(currentBusy)}
-                                    onPress={() => void makePackMineAction(pack)}
-                                  >
-                                    {currentBusy === `mine:${pack.slug}`
-                                      ? 'Creating private copy…'
-                                      : 'Make it mine'}
-                                  </Button>
-                                </Row>
-                              </Stack>
-                            </Callout>
-                          ) : null}
-
-                          {pack.upstreamUrl ? (
-                            <Stack gap="xs">
-                              <Text muted size="xs">
-                                Upstream template: <Code>{pack.upstreamUrl}</Code>
-                              </Text>
-                              <Select
-                                label="Upstream updates"
-                                value={pack.updatePolicy}
-                                disabled={Boolean(currentBusy)}
-                                options={UPDATE_POLICY_OPTIONS}
-                                onChange={(val) =>
-                                  void setPackUpdatePolicy(pack.slug, val as UpstreamUpdatePolicy)
-                                }
-                              />
-
-                              {showUpdateBanner ? (
-                                <Callout
-                                  tone={conflictingUpdates.length > 0 ? 'danger' : 'warning'}
-                                  title={`${updates.length} upstream update(s) available`}
-                                  icon="download"
-                                >
-                                  <Stack gap="xs">
-                                    <Text size="xs">
-                                      {actionableUpdates.length} mergeable
-                                      {updates.length - actionableUpdates.length > 0
-                                        ? `, ${updates.length - actionableUpdates.length} pinned (Keep mine)`
-                                        : ''}
-                                      {conflictingUpdates.length > 0
-                                        ? `, ${conflictingUpdates.length} conflict(s) need your choice`
-                                        : ''}
-                                      .
-                                    </Text>
-                                    <Row gap="xs" wrap>
-                                      <Button
-                                        variant="solid"
-                                        size="sm"
-                                        icon="check"
-                                        disabled={Boolean(currentBusy)}
-                                        onPress={() => void acceptUpstreamAction(pack.slug)}
-                                      >
-                                        {currentBusy === `accept:${pack.slug}`
-                                          ? 'Merging…'
-                                          : 'Accept'}
-                                      </Button>
-                                      <Button
-                                        variant="outline"
-                                        size="sm"
-                                        icon="close"
-                                        disabled={Boolean(currentBusy)}
-                                        onPress={() => void skipUpstreamAction(pack.slug)}
-                                      >
-                                        {currentBusy === `skip:${pack.slug}` ? 'Skipping…' : 'Skip'}
-                                      </Button>
-                                    </Row>
-                                    <Collapsible title={`View diff (${updates.length} file(s))`}>
-                                      <Stack gap="xs">
-                                        {updates.map((u) => (
-                                          <Card
-                                            key={u.path}
-                                            title={u.path}
-                                            description={`${u.status} · ${u.itemKind}${u.itemSlug ? `:${u.itemSlug}` : ''}`}
-                                          >
-                                            <Stack gap="xs">
-                                              <Row gap="xs" wrap>
-                                                <Badge tone="neutral">{u.status}</Badge>
-                                                {u.pinned ? (
-                                                  <Badge tone="accent">pinned (skipped)</Badge>
-                                                ) : null}
-                                                {u.hasConflict ? (
-                                                  <Badge tone="danger">conflict</Badge>
-                                                ) : null}
-                                              </Row>
-                                              {u.diff ? <Code block>{u.diff}</Code> : null}
-                                              {u.hasConflict && !u.pinned ? (
-                                                <Row gap="xs" wrap>
-                                                  <Button
-                                                    variant="outline"
-                                                    size="sm"
-                                                    disabled={Boolean(currentBusy)}
-                                                    onPress={() =>
-                                                      void acceptUpstreamAction(pack.slug, {
-                                                        paths: [u.path],
-                                                        conflictResolution: 'keep-mine'
-                                                      })
-                                                    }
-                                                  >
-                                                    Keep mine
-                                                  </Button>
-                                                  <Button
-                                                    variant="solid"
-                                                    tone="danger"
-                                                    size="sm"
-                                                    disabled={Boolean(currentBusy)}
-                                                    onPress={() =>
-                                                      void acceptUpstreamAction(pack.slug, {
-                                                        paths: [u.path],
-                                                        conflictResolution: 'use-upstream'
-                                                      })
-                                                    }
-                                                  >
-                                                    Use upstream
-                                                  </Button>
-                                                </Row>
-                                              ) : null}
-                                            </Stack>
-                                          </Card>
-                                        ))}
-                                      </Stack>
-                                    </Collapsible>
-                                  </Stack>
-                                </Callout>
-                              ) : pack.upstreamSkipped && updates.length > 0 ? (
-                                <Row gap="xs" align="center" wrap>
-                                  <Text muted size="xs">
-                                    Skipped {updates.length} upstream update(s) (
-                                    {pack.upstreamHeadSha?.slice(0, 7)}).
-                                  </Text>
-                                  <Button
-                                    variant="ghost"
-                                    size="sm"
-                                    disabled={Boolean(currentBusy)}
-                                    onPress={() => void acceptUpstreamAction(pack.slug)}
-                                  >
-                                    Accept anyway
-                                  </Button>
-                                </Row>
-                              ) : null}
-                            </Stack>
-                          ) : null}
-
-                          <Row gap="xs" wrap>
-                            {!pack.isPrimary ? (
-                              <Button
-                                variant="solid"
-                                size="sm"
-                                icon="star"
-                                disabled={Boolean(currentBusy)}
-                                onPress={() => void setPrimaryPackAction(pack.url, pack.slug)}
-                              >
-                                {currentBusy === `primary:${pack.slug}` ? 'Setting…' : 'Set as primary'}
-                              </Button>
-                            ) : null}
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              icon="refresh"
-                              disabled={data.syncing || Boolean(currentBusy)}
-                              onPress={() => void syncPacks()}
-                            >
-                              Sync
-                            </Button>
-                            {pack.canPush ? (
-                              <Button
-                                variant="outline"
-                                size="sm"
-                                icon="add"
-                                disabled={Boolean(currentBusy) || isSaving}
-                                onPress={() => openCreateSkill(pack.slug)}
-                              >
-                                New skill
-                              </Button>
-                            ) : null}
-                            <Button
-                              variant="ghost"
-                              tone="danger"
-                              size="sm"
-                              icon="delete"
-                              disabled={Boolean(currentBusy)}
-                              onPress={() => void removePackSource(pack.url, pack.slug)}
-                            >
-                              {currentBusy === `rm:${pack.slug}` ? 'Removing…' : 'Remove'}
-                            </Button>
-                          </Row>
-                        </Stack>
-                      </Card>
-                    )
-                  })}
-                </Stack>
-              )}
-            </Stack>
+          <Tab value="packs" label="Packs">
+            <PacksTab
+              data={data}
+              busy={currentBusy}
+              saving={isSaving}
+              skillDraft={read(skillEditorDraft)}
+              packDraft={read(newPackDraft)}
+            />
           </Tab>
         </Tabs>
       )}
