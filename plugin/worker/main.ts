@@ -18,6 +18,7 @@ import type {
 import { agyShimDir, ensureAgyShim, hasAgyShimInstalled } from './agy-shim'
 import { hasStandbyBanner } from './bot-backup'
 import { createBackupService } from './backup-service'
+import { createQuestionEscalator } from './question-escalation'
 import {
   appendBotIntentResult,
   ensureBotCli,
@@ -112,12 +113,15 @@ const FLEET_EVENT_DEBOUNCE_MS = 600
 const BOT_BACKUP_INTERVAL_MS = 10 * 60_000
 const BOT_BACKUP_STARTUP_DELAY_MS = 20_000
 const WRITE_ACCESS_CACHE_MS = 10 * 60_000
+const QUESTION_SCAN_INTERVAL_MS = 10_000
 
 let activePeriodicTimer: ReturnType<typeof setInterval> | null = null
 let activeFleetTimer: ReturnType<typeof setInterval> | null = null
 let activeFleetDebounce: ReturnType<typeof setTimeout> | null = null
 let activeCaptainWatchTimer: ReturnType<typeof setInterval> | null = null
 let activeBackupTimer: ReturnType<typeof setInterval> | null = null
+let activeQuestionTimer: ReturnType<typeof setInterval> | null = null
+let activeQuestionEscalator: { dispose: () => void } | null = null
 let activeBotsFsWatchers: FSWatcher[] = []
 let activeDisposer: (() => void) | null = null
 
@@ -288,6 +292,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       clearInterval(activeBackupTimer)
       activeBackupTimer = null
     }
+    if (activeQuestionTimer) {
+      clearInterval(activeQuestionTimer)
+      activeQuestionTimer = null
+    }
+    activeQuestionEscalator?.dispose()
+    activeQuestionEscalator = null
     if (activeBotsFsWatchers.length > 0) {
       for (const w of activeBotsFsWatchers) {
         try {
@@ -317,6 +327,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       refreshPendingCaptainFromDisk()
     }
   })
+
+  const questionEscalator = createQuestionEscalator({
+    runOrca: runOrcaCli,
+    listBots: () => listInstalledOrcaBots().map((bot) => ({ name: bot.name, standby: hasStandbyBanner(bot.folderPath) })),
+    log: (line) => orca.log(line)
+  })
+  activeQuestionEscalator = questionEscalator
 
   function resolvePackDir(packSlug: string, packUrl?: string): string {
     const loaded = packsBySlug.get(packSlug)
@@ -1835,7 +1852,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     scheduleFleetRefresh()
   })
 
-  orca.events.on('agent.status.changed', () => {
+  orca.events.on('agent.status.changed', (event) => {
+    if (event.state === 'blocked' || event.state === 'waiting' || event.state === 'working') {
+      void questionEscalator.scan()
+    }
     if (pendingChatRenames.size > 0) {
       void reconcilePendingChatRenames()
     }
@@ -3216,6 +3236,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     void backupService.runBackupCycle()
   }, BOT_BACKUP_INTERVAL_MS)
   activeBackupTimer.unref?.()
+  activeQuestionTimer = setInterval(() => {
+    if (!disposed) void questionEscalator.scan()
+  }, QUESTION_SCAN_INTERVAL_MS)
+  activeQuestionTimer.unref?.()
 }
 
 export function deactivate(): void {

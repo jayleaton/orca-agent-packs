@@ -166,6 +166,10 @@ No extra repository or service: Agent Packs uses the Orca machines you already p
 - **Single machine:** with zero paired machines nothing is written and nothing runs.
 - **Transport:** the sending machine opens a short-lived terminal on the paired machine and sends base64 envelopes with `orca terminal send`; the receiving Agent Packs `terminal.send` hook consumes them (they never reach the shell) and replies through the hook's deny reason. Bulk pulls from a paired machine come back through its `orca plugin logs`. Each paired machine needs this version of Agent Packs and at least one project or folder open in Orca.
 
+## Worker Questions: 60-Second Owner Grace
+
+When a worker started by one of this machine's bots asks a question (a `question` mail from `orca orchestration ask`, or Orca's "Worker is waiting on a prompt" escalation that a message can answer) and nobody answers it within 60 seconds, Agent Packs hands the owning bot the question with `orca orchestration send --to bot:<name> --type handoff`, once per question. The bot then picks the recommended or best reversible option, unblocks the worker, and notes the choice on its item. The owner is the bot whose `orca bot work list` holds the worker's dispatch or shares its Run. Standalone workers, bots in standby, permission prompts and prompts only a person at the terminal can answer are left alone; bots still leave credentials, spending, destructive or outward-facing actions and irreversible product calls for you.
+
 ## Design Notes (Verified on Orca 1.4.281)
 
 - **Terminal mode:** `agent.launch.before` and `agent.prompt.before` rewrite CLI flags, install only the agent's declared skills, and prepend `<agent-instructions>` to the first prompt.
